@@ -13,3 +13,6 @@ build/
 
 # Internal agent scripts — not part of open-source release
 agents/
+
+# Claude Code project files — local only
+.claude/

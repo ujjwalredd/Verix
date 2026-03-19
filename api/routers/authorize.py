@@ -43,6 +43,7 @@ from api.crypto import verify_certificate
 from api.database import get_db
 from api.models import Agent
 from api.policy_engine import evaluate_policies
+from api.rate_limit import authorize_org_limiter
 from api.schemas import AuthorizeRequest, AuthorizeResponse
 from api.utils import _ts
 
@@ -106,6 +107,9 @@ def authorize_interaction(
 
     The calling organization must own the initiating agent.
     """
+    # Per-org rate limit — prevents a leaked API key from flooding authorizations.
+    authorize_org_limiter.by_org(org.id)
+
     if not body.task_type or not body.task_type.strip():
         raise HTTPException(
             status_code=400,

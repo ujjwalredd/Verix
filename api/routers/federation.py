@@ -145,6 +145,29 @@ def federation_merkle_root(
     Public endpoint — the Merkle root is not sensitive (it's a hash).
     The signature guarantees it came from this node.
     """
+    # Verify that at least one org in the requested pair is hosted locally.
+    # Without this check, any caller can probe arbitrary org ID pairs and learn
+    # whether those orgs have a transaction history (EMPTY_TREE vs real hash).
+    # Legitimate peers only request Merkle roots for pairs they are party to,
+    # which always involves at least one org on this node.
+    local_org = (
+        db.query(Organization)
+        .filter(
+            Organization.id.in_([initiating_org_id, receiving_org_id]),
+            Organization.status == "active",
+        )
+        .first()
+    )
+    if local_org is None:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error_code": "ORG_NOT_LOCAL",
+                "message": "Neither organization in the requested pair is hosted on this node",
+                "timestamp": _ts(),
+            },
+        )
+
     leaf_hashes = get_org_pair_leaf_hashes(db, initiating_org_id, receiving_org_id)
     root = compute_merkle_root(leaf_hashes)
 

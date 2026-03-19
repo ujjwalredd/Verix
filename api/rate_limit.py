@@ -85,24 +85,27 @@ class SlidingWindowRateLimiter:
 
         return actual_ip or "unknown"
 
-    def __call__(self, request: Request) -> None:
-        """FastAPI dependency entry point."""
-        ip = self._client_ip(request)
+    def _apply(self, key: str) -> None:
+        """
+        Core sliding window check for the given key (an IP address or org ID).
+
+        Raises 429 if the key has exceeded ``max_requests`` in the window.
+        Called by both __call__ (IP-keyed) and by_org (org-keyed).
+        """
         now = datetime.now(timezone.utc).timestamp()
         cutoff = now - self._window
 
         with self._lock:
-            q = self._requests.get(ip)
+            q = self._requests.get(key)
 
             if q is not None:
                 # Evict timestamps outside the current window
                 while q and q[0] < cutoff:
                     q.popleft()
-                # If the deque is now empty, remove the IP entry entirely.
-                # This prevents the dict from growing unboundedly under
-                # distributed attacks from thousands of unique IPs.
+                # If the deque is now empty, remove the entry entirely.
+                # This prevents the dict from growing unboundedly.
                 if not q:
-                    del self._requests[ip]
+                    del self._requests[key]
                     q = None
 
             if q is not None and len(q) >= self._max:
@@ -111,7 +114,7 @@ class SlidingWindowRateLimiter:
                     detail={
                         "error_code": "RATE_LIMIT_EXCEEDED",
                         "message": (
-                            f"Too many requests from this IP. "
+                            f"Too many requests. "
                             f"Limit: {self._max} per {self._window}s."
                         ),
                         "timestamp": datetime.now(timezone.utc).strftime(
@@ -120,10 +123,26 @@ class SlidingWindowRateLimiter:
                     },
                 )
 
-            # Record this request (create deque for new IPs)
-            if ip not in self._requests:
-                self._requests[ip] = deque()
-            self._requests[ip].append(now)
+            # Record this request (create deque on first hit for this key)
+            if key not in self._requests:
+                self._requests[key] = deque()
+            self._requests[key].append(now)
+
+    def __call__(self, request: Request) -> None:
+        """IP-based rate limiting — FastAPI dependency entry point for public endpoints."""
+        self._apply(self._client_ip(request))
+
+    def by_org(self, org_id: str) -> None:
+        """
+        Org-based rate limiting for authenticated endpoints.
+
+        Keyed by org ID rather than IP so that a multi-tenant deployment
+        cannot have one org's traffic exhaust the quota for another org.
+        Call directly inside the route handler after resolving the org:
+
+            authorize_org_limiter.by_org(org.id)
+        """
+        self._apply(f"org:{org_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -143,3 +162,18 @@ federation_agent_limiter = SlidingWindowRateLimiter(max_requests=120, window_sec
 
 # GET /federation/merkle-root — 30 per IP per minute (sync is infrequent)
 federation_merkle_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60)
+
+# ---------------------------------------------------------------------------
+# Per-org authenticated write endpoint limiters
+# Keyed by org ID — one org cannot exhaust another org's quota.
+# Call as `<limiter>.by_org(org.id)` inside the route handler.
+# ---------------------------------------------------------------------------
+
+# POST /authorize — 60 authorization requests per org per minute
+authorize_org_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60)
+
+# POST /ledger/start — 120 ledger entries per org per minute
+ledger_start_org_limiter = SlidingWindowRateLimiter(max_requests=120, window_seconds=60)
+
+# POST /ledger/complete — 120 completions per org per minute
+ledger_complete_org_limiter = SlidingWindowRateLimiter(max_requests=120, window_seconds=60)

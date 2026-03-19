@@ -18,11 +18,12 @@ JTI replay prevention:
 
 import threading
 import uuid
-from collections import defaultdict
+import weakref
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from api.auth import get_current_org
@@ -37,6 +38,7 @@ from api.ledger_utils import (
     get_prev_chain_hash,
 )
 from api.models import Agent, LedgerEntry, UsedToken
+from api.rate_limit import ledger_complete_org_limiter, ledger_start_org_limiter
 from api.schemas import (
     LedgerCompleteRequest,
     LedgerCompleteResponse,
@@ -54,15 +56,26 @@ router = APIRouter(prefix="/ledger", tags=["Ledger"])
 # Per-org-pair chain hash mutex
 # Prevents race conditions when two concurrent ledger_start calls for the
 # same org pair both read the same prev_chain_hash.
+#
+# WeakValueDictionary — lock objects are automatically pruned when no thread
+# holds a reference to them (i.e., no thread is inside the `with` block for
+# that org pair). This prevents the dict from growing unboundedly across a
+# long-running process with many unique org pairs (same class of issue fixed
+# in the rate limiter). The caller receives a strong reference for the
+# duration of the `with` statement, preventing premature GC.
 # ---------------------------------------------------------------------------
-_chain_locks: dict[tuple, threading.Lock] = defaultdict(threading.Lock)
+_chain_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _chain_locks_meta = threading.Lock()
 
 
 def _get_chain_lock(init_org: str, recv_org: str) -> threading.Lock:
     key = (init_org, recv_org)
     with _chain_locks_meta:
-        return _chain_locks[key]
+        lock = _chain_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _chain_locks[key] = lock
+        return lock
 
 
 def _decode_token(token: str) -> dict:
@@ -129,17 +142,6 @@ def ledger_start(
             },
         )
 
-    # --- JTI replay prevention — one token, one ledger entry ---
-    if db.query(UsedToken).filter(UsedToken.jti == jti).first() is not None:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error_code": "TOKEN_ALREADY_USED",
-                "message": "This authorization token has already been used. Request a new token.",
-                "timestamp": _ts(),
-            },
-        )
-
     # Strict parameter binding — token must match the request exactly.
     # Prevents reuse of a token meant for a different agent pair or task.
     if decoded.get("initiating_agent_id") != body.initiating_agent_id:
@@ -195,10 +197,30 @@ def ledger_start(
             },
         )
 
+    # Per-org rate limit on ledger writes (authenticated, keyed by org ID).
+    ledger_start_org_limiter.by_org(org.id)
+
     # --- Compute chain hash and leaf hash (serialized per org pair) ---
     # The chain lock prevents two concurrent requests from reading the same
     # prev_chain_hash and producing a broken chain sequence.
+    #
+    # TOCTOU fix: the JTI replay check is performed INSIDE this lock so that
+    # two concurrent requests carrying the same token are fully serialized.
+    # Without this, both threads could pass the UsedToken check before either
+    # commits, resulting in a duplicate-jti IntegrityError (an unhandled 500)
+    # instead of a clean 400 TOKEN_ALREADY_USED.
     with _get_chain_lock(init_agent.org_id, recv_agent.org_id):
+        # JTI replay prevention — must be inside the lock (see comment above).
+        if db.query(UsedToken).filter(UsedToken.jti == jti).first() is not None:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "TOKEN_ALREADY_USED",
+                    "message": "This authorization token has already been used. Request a new token.",
+                    "timestamp": _ts(),
+                },
+            )
+
         entry_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
 
@@ -243,9 +265,24 @@ def ledger_start(
             leaf_hash=leaf_hash,
         )
         db.add(entry)
-        # Single commit ensures UsedToken and LedgerEntry are written atomically.
+        # Single commit — UsedToken and LedgerEntry are written atomically.
         # If this commit fails, neither row is persisted and the token remains unused.
-        db.commit()
+        # IntegrityError catch is a safety belt: with the JTI check inside the lock,
+        # a duplicate jti can only reach here if two requests share DIFFERENT org pairs
+        # (different chain locks). In that case the constraint fires and we return
+        # a clean 400 instead of an unhandled 500.
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "TOKEN_ALREADY_USED",
+                    "message": "This authorization token has already been used. Request a new token.",
+                    "timestamp": _ts(),
+                },
+            )
         db.refresh(entry)
 
     return LedgerStartResponse(
@@ -268,6 +305,8 @@ def ledger_complete(
     Only the initiating organization may complete an entry.
     An entry can only be completed once.
     """
+    ledger_complete_org_limiter.by_org(org.id)
+
     entry = db.query(LedgerEntry).filter(LedgerEntry.id == body.transaction_id).first()
     if entry is None:
         raise HTTPException(

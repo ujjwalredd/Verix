@@ -24,9 +24,12 @@ own independent chain and Merkle tree.
 
 import hashlib
 import json
+import struct
 from datetime import timezone
 from typing import List
 
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 
@@ -85,6 +88,17 @@ def calculate_chain_hash(entry_fields: dict, prev_chain_hash: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _pg_advisory_key(initiating_org_id: str, receiving_org_id: str) -> int:
+    """
+    Derive a stable signed 64-bit integer from the org pair for use as a
+    PostgreSQL advisory lock key. SHA-256 provides a uniform distribution
+    across the int64 space; taking the first 8 bytes keeps it in range.
+    """
+    raw = (initiating_org_id + "|" + receiving_org_id).encode("utf-8")
+    digest = hashlib.sha256(raw).digest()[:8]
+    return struct.unpack(">q", digest)[0]   # signed int64
+
+
 def get_prev_chain_hash(
     db: Session,
     initiating_org_id: str,
@@ -94,22 +108,34 @@ def get_prev_chain_hash(
     Return the chain_hash of the most recent ledger entry for this org pair.
     Returns "GENESIS" if no prior entry exists.
 
-    Uses SELECT FOR UPDATE to serialize concurrent chain writes in PostgreSQL
-    multi-worker deployments. Combined with the in-process threading lock in
-    ledger.py, this covers both single-process (SQLite / one uvicorn worker)
-    and multi-process (PostgreSQL + gunicorn/uvicorn --workers N) scenarios.
+    Two-level concurrency protection:
 
-    Note: SQLite silently ignores FOR UPDATE (its file-level write lock
-    provides equivalent serialization). The threading lock in ledger.py
-    handles intra-process concurrency for SQLite.
+    1. Threading lock (ledger.py) — serializes concurrent requests within the
+       same process (SQLite / single uvicorn worker).
 
-    Edge case: the very first entry for an org pair (GENESIS) has no row to
-    lock. Two workers racing to create the first entry can both read "GENESIS"
-    and produce a forked chain. For production PostgreSQL deployments where
-    this matters, use a pg_advisory_lock on the org pair key before calling
-    this function.
+    2. pg_advisory_xact_lock — serializes across multiple PostgreSQL workers.
+       The lock is transaction-scoped and releases automatically on commit or
+       rollback. This covers the GENESIS race: when no prior row exists for
+       an org pair, SELECT FOR UPDATE has no row to lock, so two workers can
+       both read "GENESIS" and produce a forked chain. The advisory lock is
+       keyed by a stable hash of the org pair, ensuring mutual exclusion even
+       before the first row is inserted.
+
+    SQLite raises OperationalError for unknown functions, so the advisory lock
+    attempt is silently skipped for SQLite deployments. The threading lock in
+    ledger.py is sufficient for single-process SQLite.
     """
     from api.models import LedgerEntry
+
+    # Acquire a PostgreSQL transaction-scoped advisory lock for this org pair.
+    # Skipped silently on SQLite (OperationalError: no such function).
+    try:
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": _pg_advisory_key(initiating_org_id, receiving_org_id)},
+        )
+    except OperationalError:
+        pass  # Non-PostgreSQL backend — threading lock is sufficient
 
     last = (
         db.query(LedgerEntry)

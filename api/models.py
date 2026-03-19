@@ -37,7 +37,7 @@ class Agent(Base):
     __tablename__ = "agents"
 
     id = Column(String, primary_key=True, default=_new_uuid)
-    org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+    org_id = Column(String, ForeignKey("organizations.id"), nullable=False, index=True)
     name = Column(String, nullable=False)
     description = Column(Text, nullable=True)
     capabilities = Column(Text, nullable=True)      # comma-separated
@@ -104,7 +104,7 @@ class Policy(Base):
     __tablename__ = "policies"
 
     id = Column(String, primary_key=True, default=_new_uuid)
-    org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+    org_id = Column(String, ForeignKey("organizations.id"), nullable=False, index=True)
     direction = Column(String, nullable=False)         # "inbound" or "outbound"
     task_type = Column(String, nullable=True)          # null means all task types
     min_trust_level = Column(Integer, nullable=False, default=1)

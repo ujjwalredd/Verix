@@ -33,6 +33,7 @@ import base64
 import hashlib
 import json
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, Tuple
 
 from cryptography.exceptions import InvalidSignature
@@ -46,15 +47,23 @@ SIGNATURE_MAX_AGE_SECONDS = 300  # 5 minutes
 # Node key loaders (dedicated keys, separate from certificate keys)
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=1)
 def _load_node_private_key():
-    """Load the node federation Ed25519 private key from config."""
+    """
+    Load and cache the node federation Ed25519 private key.
+
+    Cached after the first call — keys are read from settings which are
+    frozen at startup, so repeated deserialization (base64 + PEM parse) on
+    every sign_payload() call is unnecessary overhead.
+    """
     from api.config import settings
     pem_bytes = base64.b64decode(settings.NODE_PRIVATE_KEY)
     return serialization.load_pem_private_key(pem_bytes, password=None)
 
 
+@lru_cache(maxsize=1)
 def _load_node_public_key():
-    """Load the node federation Ed25519 public key from config."""
+    """Load and cache the node federation Ed25519 public key."""
     from api.config import settings
     pem_bytes = base64.b64decode(settings.NODE_PUBLIC_KEY)
     return serialization.load_pem_public_key(pem_bytes)
