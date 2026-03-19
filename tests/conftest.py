@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dilithium_py.ml_dsa import ML_DSA_65
 
 # ---------------------------------------------------------------------------
-# Generate ephemeral Ed25519 key pair for the test session.
+# Generate ephemeral Ed25519 certificate key pair for the test session.
 # MUST happen before any api.* import.
 # ---------------------------------------------------------------------------
 _ed_priv = Ed25519PrivateKey.generate()
@@ -45,6 +45,28 @@ _mldsa_pk, _mldsa_sk = ML_DSA_65.keygen()
 _mldsa_sk_b64 = base64.b64encode(_mldsa_sk).decode()
 _mldsa_pk_b64 = base64.b64encode(_mldsa_pk).decode()
 
+# ---------------------------------------------------------------------------
+# Generate a SEPARATE ephemeral Ed25519 key pair for node federation signing.
+# Kept distinct from certificate keys (SEC-04).
+# ---------------------------------------------------------------------------
+_node_priv = Ed25519PrivateKey.generate()
+_node_pub = _node_priv.public_key()
+
+_node_priv_b64 = base64.b64encode(
+    _node_priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+).decode()
+
+_node_pub_b64 = base64.b64encode(
+    _node_pub.public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+).decode()
+
 os.environ["DATABASE_URL"] = "sqlite:///./test_verix.db"
 os.environ["JWT_SECRET_KEY"] = "test-jwt-secret-key-at-least-32-chars-long!!"
 os.environ["API_KEY_SALT"] = "test-api-key-salt-value-unique-string"
@@ -52,6 +74,8 @@ os.environ["CERTIFICATE_PRIVATE_KEY"] = _ed_priv_b64
 os.environ["CERTIFICATE_PUBLIC_KEY"] = _ed_pub_b64
 os.environ["CERTIFICATE_MLDSA_PRIVATE_KEY"] = _mldsa_sk_b64
 os.environ["CERTIFICATE_MLDSA_PUBLIC_KEY"] = _mldsa_pk_b64
+os.environ["NODE_PRIVATE_KEY"] = _node_priv_b64
+os.environ["NODE_PUBLIC_KEY"] = _node_pub_b64
 
 # ---------------------------------------------------------------------------
 # Now safe to import app modules
@@ -61,8 +85,16 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
+from fastapi import Request  # noqa: E402
+
 from api.database import Base, get_db  # noqa: E402
 from api.main import app  # noqa: E402
+from api.rate_limit import (  # noqa: E402
+    agent_verify_limiter,
+    federation_agent_limiter,
+    federation_merkle_limiter,
+    org_create_limiter,
+)
 
 _TEST_DB_URL = "sqlite:///./test_verix.db"
 _test_engine = create_engine(
@@ -82,6 +114,16 @@ def override_get_db():
 
 # Override the DB dependency at module level so it applies to every test.
 app.dependency_overrides[get_db] = override_get_db
+
+# Disable IP-based rate limiting during tests — all requests come from
+# the same loopback address and would exhaust the limit after a few tests.
+def _no_rate_limit(request: Request) -> None:  # noqa: ARG001
+    pass
+
+app.dependency_overrides[org_create_limiter] = _no_rate_limit
+app.dependency_overrides[agent_verify_limiter] = _no_rate_limit
+app.dependency_overrides[federation_agent_limiter] = _no_rate_limit
+app.dependency_overrides[federation_merkle_limiter] = _no_rate_limit
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # ---------------------------------------------------------------------------
@@ -25,8 +25,8 @@ class ErrorResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class OrganizationCreate(BaseModel):
-    name: str
-    industry: Optional[str] = None
+    name: str = Field(max_length=200)
+    industry: Optional[str] = Field(default=None, max_length=200)
 
 
 class OrganizationResponse(BaseModel):
@@ -44,7 +44,7 @@ class OrganizationResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class ApiKeyCreate(BaseModel):
-    name: str
+    name: str = Field(max_length=200)
 
 
 class ApiKeyResponse(BaseModel):
@@ -62,13 +62,44 @@ class ApiKeyResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class AgentCreate(BaseModel):
-    name: str
-    description: Optional[str] = None
+    name: str = Field(max_length=200)
+    description: Optional[str] = Field(default=None, max_length=1000)
     capabilities: List[str] = Field(default_factory=list)
     trust_level: int = Field(ge=1, le=5)
 
+    @field_validator("capabilities")
+    @classmethod
+    def validate_capabilities(cls, v: List[str]) -> List[str]:
+        for cap in v:
+            if "," in cap:
+                raise ValueError(
+                    f"Capability name cannot contain commas: {cap!r}"
+                )
+            if len(cap) > 100:
+                raise ValueError(
+                    f"Capability name too long (max 100 chars): {cap!r}"
+                )
+        return v
+
+
+class AgentSummaryResponse(BaseModel):
+    """Lightweight agent record — used in list responses. No certificate payload."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    agent_id: str
+    name: str
+    org_id: str
+    trust_level: int
+    capabilities: List[str]
+    status: str
+    created_at: datetime
+    expires_at: Optional[datetime]
+
 
 class AgentResponse(BaseModel):
+    """Full agent record including the signed certificate. Used on creation/verify."""
+
     model_config = ConfigDict(from_attributes=True)
 
     agent_id: str
@@ -80,6 +111,13 @@ class AgentResponse(BaseModel):
     created_at: datetime
     expires_at: Optional[datetime]
     certificate: Dict[str, Any]
+
+
+class AgentListResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    agents: List[AgentSummaryResponse]
 
 
 class AgentVerifyResponse(BaseModel):
@@ -170,7 +208,7 @@ class MerkleRootResponse(BaseModel):
 
 class MerkleProofStep(BaseModel):
     hash: str
-    position: str  # "left" or "right"
+    position: str = Field(pattern="^(left|right)$")
 
 
 class MerkleProofResponse(BaseModel):
@@ -186,7 +224,7 @@ class MerkleProofResponse(BaseModel):
 
 class PolicyCreate(BaseModel):
     direction: str = Field(pattern="^(inbound|outbound)$")
-    task_type: Optional[str] = None
+    task_type: Optional[str] = Field(default=None, max_length=200)
     min_trust_level: int = Field(ge=1, le=5)
     allowed_org_ids: Optional[List[str]] = None
     blocked_org_ids: Optional[List[str]] = None
@@ -231,3 +269,107 @@ class PolicyResponse(BaseModel):
             enabled=policy.enabled,
             created_at=policy.created_at,
         )
+
+
+class PolicyListResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    policies: List[PolicyResponse]
+
+
+# ---------------------------------------------------------------------------
+# Federation — node identity
+# ---------------------------------------------------------------------------
+
+class NodeInfoResponse(BaseModel):
+    node_id: str
+    node_url: str
+    node_public_key_ed25519: str
+    node_public_key_mldsa65: str
+    orgs: List[str]
+    version: str
+    signed_at: str
+    signature: str
+
+
+# ---------------------------------------------------------------------------
+# Federation — federated agent response
+# ---------------------------------------------------------------------------
+
+class FederatedAgentResponse(BaseModel):
+    agent_id: str
+    org_id: str
+    org_name: str
+    name: str
+    capabilities: List[str]
+    trust_level: int
+    status: str
+    expires_at: Optional[str]
+    certificate: Dict[str, Any]
+    issuing_node_id: str
+    issuing_node_url: str
+    signed_at: str
+    signature: str
+
+
+# ---------------------------------------------------------------------------
+# Federation — Merkle root (signed)
+# ---------------------------------------------------------------------------
+
+class MerkleRootSignedResponse(BaseModel):
+    initiating_org_id: str
+    receiving_org_id: str
+    merkle_root: str
+    issuing_node_id: str
+    signed_at: str
+    signature: str
+
+
+# ---------------------------------------------------------------------------
+# Peers
+# ---------------------------------------------------------------------------
+
+class PeerNodeCreate(BaseModel):
+    node_url: str
+    node_id: Optional[str] = None
+    node_public_key_ed25519: Optional[str] = None   # if omitted, fetched via TOFU
+    node_public_key_mldsa65: Optional[str] = None
+    label: Optional[str] = None
+    verified: bool = False
+
+
+class PeerNodeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    node_url: str
+    node_id: Optional[str]
+    node_public_key_ed25519: str
+    node_public_key_mldsa65: Optional[str]
+    label: Optional[str]
+    verified: bool
+    last_seen_at: Optional[datetime]
+    created_at: datetime
+
+
+class PeerNodeDiscoverResponse(BaseModel):
+    node_url: str
+    node_id: Optional[str]
+    node_public_key_ed25519: Optional[str]
+    node_public_key_mldsa65: Optional[str]
+    orgs: List[str]
+    version: Optional[str]
+    warning: str
+
+
+class MerkleSyncResponse(BaseModel):
+    peer_id: str
+    peer_url: str
+    initiating_org_id: str
+    receiving_org_id: str
+    local_root: str
+    peer_root: Optional[str]
+    match: bool
+    peer_signed: bool
+    local_entry_count: int

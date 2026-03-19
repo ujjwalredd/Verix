@@ -5,7 +5,7 @@ SQLAlchemy ORM models for all database tables.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, ForeignKey, Index, Integer, String, Text, DateTime
+from sqlalchemy import Boolean, Column, ForeignKey, Index, Integer, String, Text, DateTime, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from api.database import Base
@@ -48,6 +48,11 @@ class Agent(Base):
     created_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)
 
+    # Federation: "local" for agents registered on this node,
+    # "federated" for agents discovered from a peer node and cached here.
+    source = Column(String, default="local", nullable=False)
+    federated_node_url = Column(String, nullable=True)  # peer URL if source=="federated"
+
     organization = relationship("Organization", back_populates="agents", foreign_keys=[org_id])
     initiated_transactions = relationship(
         "LedgerEntry",
@@ -63,6 +68,11 @@ class Agent(Base):
 
 class LedgerEntry(Base):
     __tablename__ = "ledger_entries"
+    __table_args__ = (
+        # Speeds up Merkle root queries, chain hash lookups, and rate-limit counts
+        # (all filter on org pair + time).
+        Index("ix_ledger_org_pair_time", "initiating_org_id", "receiving_org_id", "created_at"),
+    )
 
     id = Column(String, primary_key=True, default=_new_uuid)
     initiating_agent_id = Column(String, ForeignKey("agents.id"), nullable=False)
@@ -120,6 +130,33 @@ class ApiKey(Base):
     revoked = Column(Boolean, default=False, nullable=False)
 
     organization = relationship("Organization", back_populates="api_keys")
+
+
+class PeerNode(Base):
+    """
+    A known peer Verix node.
+
+    Federation works like SSH known_hosts:
+      - First contact requires manual verification of the peer's public key
+        (out-of-band, e.g. via secure email or phone).
+      - After the public key is stored here, all subsequent responses from
+        that peer are signature-verified automatically.
+      - verified=False means the key was auto-fetched (TOFU) and is pending
+        manual confirmation. Federated lookups still work but are flagged.
+
+    Node ID is derived: SHA-256(Ed25519 public key raw bytes).
+    """
+    __tablename__ = "peer_nodes"
+
+    id = Column(String, primary_key=True, default=_new_uuid)
+    node_url = Column(String, unique=True, nullable=False, index=True)
+    node_id = Column(String, nullable=True, index=True)          # SHA-256 of peer's pub key
+    node_public_key_ed25519 = Column(Text, nullable=False)       # base64-encoded PEM
+    node_public_key_mldsa65 = Column(Text, nullable=True)        # base64-encoded raw bytes
+    label = Column(String, nullable=True)                        # human-readable name
+    verified = Column(Boolean, default=False, nullable=False)    # manually verified
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
 
 
 class UsedToken(Base):

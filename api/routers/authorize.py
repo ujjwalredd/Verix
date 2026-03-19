@@ -44,12 +44,9 @@ from api.database import get_db
 from api.models import Agent
 from api.policy_engine import evaluate_policies
 from api.schemas import AuthorizeRequest, AuthorizeResponse
+from api.utils import _ts
 
 router = APIRouter(tags=["Authorization"])
-
-
-def _ts() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _build_auth_token(
@@ -103,7 +100,7 @@ def authorize_interaction(
 
     Evaluates in order:
       1. Both agents exist and their certificates are valid
-      2. Neither agent is revoked
+      2. Neither agent is revoked or expired (DB expires_at)
       3. Bilateral policy check (both orgs' policies must approve)
       4. Issues a 15-minute Capability-Scoped Authorization Token on success
 
@@ -144,21 +141,82 @@ def authorize_interaction(
             },
         )
 
-    # --- Load receiving agent ---
+    # --- Load receiving agent (local first, then federated fallback) ---
     receiving_agent = (
         db.query(Agent).filter(Agent.id == body.receiving_agent_id).first()
     )
+    if receiving_agent is None:
+        # Agent not found locally — try known peer nodes.
+        # This is the core federation primitive: Company X can authorize
+        # interactions with Company Y's agents without pre-registering them.
+        from api.federation_client import lookup_agent_from_peers
+        receiving_agent = lookup_agent_from_peers(body.receiving_agent_id, db)
+
     if receiving_agent is None:
         raise HTTPException(
             status_code=404,
             detail={
                 "error_code": "RECEIVING_AGENT_NOT_FOUND",
-                "message": f"Receiving agent {body.receiving_agent_id} not found",
+                "message": (
+                    f"Receiving agent {body.receiving_agent_id} not found locally "
+                    "or on any known peer node"
+                ),
                 "timestamp": _ts(),
             },
         )
 
-    # --- Verify both certificates ---
+    # --- Check revocation status ---
+    if initiating_agent.status == "revoked":
+        return AuthorizeResponse(
+            authorized=False,
+            reason="Initiating agent has been revoked",
+            error_code="INITIATING_AGENT_REVOKED",
+        )
+    if receiving_agent.status == "revoked":
+        return AuthorizeResponse(
+            authorized=False,
+            reason="Receiving agent has been revoked",
+            error_code="RECEIVING_AGENT_REVOKED",
+        )
+
+    # --- Check DB-level expiry (expires_at column) ---
+    # SQLite returns timezone-naive datetimes; normalise to UTC before comparing.
+    now = datetime.now(timezone.utc)
+
+    def _as_utc(dt):
+        if dt is None:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    init_expires = _as_utc(initiating_agent.expires_at)
+    recv_expires = _as_utc(receiving_agent.expires_at)
+
+    if init_expires and init_expires < now:
+        return AuthorizeResponse(
+            authorized=False,
+            reason=f"Initiating agent certificate expired at {init_expires.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            error_code="INITIATING_AGENT_EXPIRED",
+        )
+    if recv_expires and recv_expires < now:
+        return AuthorizeResponse(
+            authorized=False,
+            reason=f"Receiving agent certificate expired at {recv_expires.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            error_code="RECEIVING_AGENT_EXPIRED",
+        )
+
+    # --- Verify both certificates (cryptographic signature + expiry in cert payload) ---
+    if not initiating_agent.certificate:
+        return AuthorizeResponse(
+            authorized=False,
+            reason="Initiating agent has no certificate",
+            error_code="INITIATING_CERT_MISSING",
+        )
+    if not receiving_agent.certificate:
+        return AuthorizeResponse(
+            authorized=False,
+            reason="Receiving agent has no certificate",
+            error_code="RECEIVING_CERT_MISSING",
+        )
     init_cert = json.loads(initiating_agent.certificate)
     recv_cert = json.loads(receiving_agent.certificate)
 
@@ -176,20 +234,6 @@ def authorize_interaction(
             authorized=False,
             reason=f"Receiving agent certificate is invalid: {recv_reason}",
             error_code="RECEIVING_CERT_INVALID",
-        )
-
-    # --- Check revocation status ---
-    if initiating_agent.status == "revoked":
-        return AuthorizeResponse(
-            authorized=False,
-            reason="Initiating agent has been revoked",
-            error_code="INITIATING_AGENT_REVOKED",
-        )
-    if receiving_agent.status == "revoked":
-        return AuthorizeResponse(
-            authorized=False,
-            reason="Receiving agent has been revoked",
-            error_code="RECEIVING_AGENT_REVOKED",
         )
 
     # --- Bilateral policy evaluation ---

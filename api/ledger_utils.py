@@ -93,6 +93,21 @@ def get_prev_chain_hash(
     """
     Return the chain_hash of the most recent ledger entry for this org pair.
     Returns "GENESIS" if no prior entry exists.
+
+    Uses SELECT FOR UPDATE to serialize concurrent chain writes in PostgreSQL
+    multi-worker deployments. Combined with the in-process threading lock in
+    ledger.py, this covers both single-process (SQLite / one uvicorn worker)
+    and multi-process (PostgreSQL + gunicorn/uvicorn --workers N) scenarios.
+
+    Note: SQLite silently ignores FOR UPDATE (its file-level write lock
+    provides equivalent serialization). The threading lock in ledger.py
+    handles intra-process concurrency for SQLite.
+
+    Edge case: the very first entry for an org pair (GENESIS) has no row to
+    lock. Two workers racing to create the first entry can both read "GENESIS"
+    and produce a forked chain. For production PostgreSQL deployments where
+    this matters, use a pg_advisory_lock on the org pair key before calling
+    this function.
     """
     from api.models import LedgerEntry
 
@@ -102,7 +117,8 @@ def get_prev_chain_hash(
             LedgerEntry.initiating_org_id == initiating_org_id,
             LedgerEntry.receiving_org_id == receiving_org_id,
         )
-        .order_by(LedgerEntry.created_at.desc())
+        .order_by(LedgerEntry.created_at.desc(), LedgerEntry.id.desc())
+        .with_for_update()  # holds row lock until the calling transaction commits
         .first()
     )
     return last.chain_hash if last is not None else "GENESIS"
@@ -205,7 +221,7 @@ def get_org_pair_leaf_hashes(
             LedgerEntry.initiating_org_id == initiating_org_id,
             LedgerEntry.receiving_org_id == receiving_org_id,
         )
-        .order_by(LedgerEntry.created_at.asc())
+        .order_by(LedgerEntry.created_at.asc(), LedgerEntry.id.asc())
         .all()
     )
     return [row.leaf_hash for row in entries]

@@ -5,7 +5,7 @@ Trust infrastructure for AI agents communicating across organizational
 boundaries via the Google A2A protocol.
 
 Three components:
-  - Agent Identity Registry      (POST /agents, GET /agents/{id}/verify)
+  - Agent Identity Registry      (POST /agents, GET /agents, GET /agents/{id}/verify)
   - Cross-Org Transaction Ledger (POST /ledger/start, POST /ledger/complete)
   - Trust Policy Engine          (POST /authorize, POST /policies)
 
@@ -13,6 +13,7 @@ Run locally:
   uvicorn api.main:app --reload --port 8000
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -22,16 +23,119 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from api.config import settings, validate_settings
 from api.database import create_all_tables
 
 logger = logging.getLogger("verix")
 
 
+async def _cleanup_expired_tokens() -> None:
+    """
+    Background task: prune expired UsedToken rows every 5 minutes.
+    UsedTokens expire after the token TTL (15 min), so this keeps the
+    table from growing unboundedly.
+    """
+    from api.database import SessionLocal
+    from api.models import UsedToken
+
+    while True:
+        await asyncio.sleep(300)  # every 5 minutes
+        db = SessionLocal()
+        try:
+            cutoff = datetime.now(timezone.utc)
+            deleted = db.query(UsedToken).filter(UsedToken.expires_at < cutoff).delete()
+            db.commit()
+            if deleted:
+                logger.info("Pruned %d expired UsedToken row(s).", deleted)
+        except Exception:
+            logger.exception("Error during UsedToken cleanup.")
+            db.rollback()
+        finally:
+            db.close()
+
+
+async def _check_chain_integrity() -> None:
+    """
+    Background task: verify chain hash integrity for all org pairs every 10 minutes.
+
+    Any mismatch means a LedgerEntry was silently altered after being written —
+    either data corruption or tampering. Logged at CRITICAL level so it surfaces
+    in any monitoring stack watching for log severity.
+    """
+    from api.database import SessionLocal
+    from api.ledger_utils import verify_chain_integrity
+    from api.models import LedgerEntry
+
+    while True:
+        await asyncio.sleep(600)  # every 10 minutes
+        db = SessionLocal()
+        try:
+            # Collect all distinct org pairs that have ledger entries
+            pairs = (
+                db.query(
+                    LedgerEntry.initiating_org_id,
+                    LedgerEntry.receiving_org_id,
+                )
+                .distinct()
+                .all()
+            )
+
+            for init_org, recv_org in pairs:
+                entries = (
+                    db.query(LedgerEntry)
+                    .filter(
+                        LedgerEntry.initiating_org_id == init_org,
+                        LedgerEntry.receiving_org_id == recv_org,
+                    )
+                    .order_by(LedgerEntry.created_at.asc(), LedgerEntry.id.asc())
+                    .all()
+                )
+                if not verify_chain_integrity(entries):
+                    logger.critical(
+                        "CHAIN INTEGRITY VIOLATION detected for org pair %s → %s. "
+                        "A LedgerEntry may have been tampered with. "
+                        "Halt operations and investigate immediately.",
+                        init_org, recv_org,
+                    )
+                else:
+                    logger.debug(
+                        "Chain integrity OK for org pair %s → %s (%d entries).",
+                        init_org, recv_org, len(entries),
+                    )
+
+        except Exception:
+            logger.exception("Error during chain integrity check.")
+            db.rollback()
+        finally:
+            db.close()
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    validate_settings()
+
+    if "sqlite" in settings.DATABASE_URL:
+        logger.warning(
+            "Running with SQLite (%s). SQLite does not support concurrent writes "
+            "and is not suitable for production. Set DATABASE_URL to a PostgreSQL "
+            "or other production-grade database.",
+            settings.DATABASE_URL,
+        )
+
     create_all_tables()
     logger.info("Verix API started. All database tables verified.")
-    yield
+
+    cleanup_task = asyncio.create_task(_cleanup_expired_tokens())
+    integrity_task = asyncio.create_task(_check_chain_integrity())
+    try:
+        yield
+    finally:
+        for task in (cleanup_task, integrity_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -152,10 +256,12 @@ def public_key():
 # Routers (imported after app creation to avoid circular imports)
 # ---------------------------------------------------------------------------
 
-from api.routers import agents, authorize, ledger, organizations, policies  # noqa: E402
+from api.routers import agents, authorize, federation, ledger, organizations, peers, policies  # noqa: E402
 
 app.include_router(organizations.router)
 app.include_router(agents.router)
 app.include_router(authorize.router)
 app.include_router(ledger.router)
 app.include_router(policies.router)
+app.include_router(federation.router)
+app.include_router(peers.router)

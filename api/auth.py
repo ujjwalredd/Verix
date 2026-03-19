@@ -17,17 +17,30 @@ Why both?
   Combined: HMAC for lookup, Argon2id as the actual security gate.
 
 API key format: vx_<64-hex-chars>  (32 random bytes, 256 bits of entropy)
+
+Argon2id cache:
+  Argon2id is intentionally expensive (64 MB RAM, 3 iterations). A
+  short-lived in-memory cache (60-second TTL, keyed by lookup_hash)
+  skips re-hashing on repeated requests from the same key within the
+  window. The DB is still queried on every request to catch revocations
+  and org status changes — only the Argon2id step is skipped on a hit.
+
+  Cache invalidation: revoked keys are detected at the DB lookup step
+  (revoked=True filter) within one request after revocation, regardless
+  of cache state.
 """
 
 import hashlib
 import hmac
 import os
+import threading
+import time
 from datetime import datetime, timezone
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHash, VerificationError, VerifyMismatchError
 from fastapi import Depends, Header, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from api.config import settings
 from api.database import get_db
@@ -42,6 +55,38 @@ _ph = PasswordHasher(
     salt_len=16,
 )
 
+# ---------------------------------------------------------------------------
+# Short-lived Argon2id result cache
+# ---------------------------------------------------------------------------
+_CACHE_TTL: int = 60  # seconds
+_auth_cache: dict = {}  # lookup_hash -> expiry_monotonic (float)
+_cache_lock = threading.Lock()
+
+
+def _cache_hit(lookup_hash: str) -> bool:
+    with _cache_lock:
+        expiry = _auth_cache.get(lookup_hash)
+        if expiry is not None and expiry > time.monotonic():
+            return True
+        if expiry is not None:
+            del _auth_cache[lookup_hash]
+        return False
+
+
+def _cache_set(lookup_hash: str) -> None:
+    with _cache_lock:
+        _auth_cache[lookup_hash] = time.monotonic() + _CACHE_TTL
+
+
+def _cache_invalidate(lookup_hash: str) -> None:
+    """Explicitly remove a key from the cache (e.g. on revocation)."""
+    with _cache_lock:
+        _auth_cache.pop(lookup_hash, None)
+
+
+# ---------------------------------------------------------------------------
+# Key generation and hashing
+# ---------------------------------------------------------------------------
 
 def generate_api_key() -> str:
     """Generate a new API key: vx_ prefix + 64 hex characters (32 random bytes)."""
@@ -76,13 +121,18 @@ def verify_api_key_hash(raw_key: str, stored_hash: str) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# FastAPI dependency
+# ---------------------------------------------------------------------------
+
 def get_current_org(
     authorization: str = Header(default=None, alias="Authorization"),
     db: Session = Depends(get_db),
 ) -> Organization:
     """
     FastAPI dependency. Reads Authorization: Bearer <api_key>, validates it
-    against the DB using HMAC lookup then Argon2id verification.
+    against the DB using HMAC lookup then Argon2id verification (cached).
+    Checks that the associated organization is active.
     Updates last_used_at and returns the associated Organization.
     """
     if not authorization:
@@ -106,14 +156,18 @@ def get_current_org(
     raw_key = authorization[len("Bearer "):]
     lookup_hash = compute_lookup_hash(raw_key)
 
-    # Step 1: Fast indexed lookup by HMAC hash
+    # Step 1: Fast indexed lookup — also loads the Organization in one JOIN
+    # to avoid a second round-trip. Revoked keys are excluded here so a
+    # revocation takes effect within the next DB query regardless of cache.
     api_key_record = (
         db.query(ApiKey)
+        .options(joinedload(ApiKey.organization))
         .filter(ApiKey.key_lookup_hash == lookup_hash, ApiKey.revoked == False)  # noqa: E712
         .first()
     )
 
     if api_key_record is None:
+        _cache_invalidate(lookup_hash)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
@@ -122,26 +176,39 @@ def get_current_org(
             },
         )
 
-    # Step 2: Argon2id verification — actual cryptographic security gate
-    if not verify_api_key_hash(raw_key, api_key_record.key_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "error_code": "INVALID_API_KEY",
-                "message": "API key verification failed",
-            },
-        )
+    # Step 2: Argon2id verification — skip if cached (same key, recent hit)
+    if not _cache_hit(lookup_hash):
+        if not verify_api_key_hash(raw_key, api_key_record.key_hash):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "error_code": "INVALID_API_KEY",
+                    "message": "API key verification failed",
+                },
+            )
+        _cache_set(lookup_hash)
 
     api_key_record.last_used_at = datetime.now(timezone.utc)
     db.commit()
 
-    org = db.query(Organization).filter(Organization.id == api_key_record.org_id).first()
+    # Step 3: Org already loaded via joinedload — no extra query needed
+    org = api_key_record.organization
     if org is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
                 "error_code": "ORG_NOT_FOUND",
                 "message": "Organization associated with API key not found",
+            },
+        )
+
+    # Step 4: Org status check — suspended orgs are rejected immediately
+    if org.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "ORG_SUSPENDED",
+                "message": f"Organization is not active (status: {org.status})",
             },
         )
 

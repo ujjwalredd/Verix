@@ -3,30 +3,34 @@ Organization registration and API key management.
 
 Bootstrap flow:
   1. POST /organizations          — unauthenticated, creates an org
-  2. POST /organizations/{id}/api-keys — unauthenticated first-key bootstrap
-  3. All subsequent requests use Bearer <api_key> for authentication
+  2. POST /organizations/{id}/api-keys — unauthenticated for FIRST key only
+  3. Subsequent key creation requires Bearer <existing_api_key> that belongs
+     to the same organization (prevents outsiders from issuing extra keys
+     once the org is bootstrapped)
+  4. All other requests use Bearer <api_key> for authentication
 """
 
 import uuid
-from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
 from api.auth import compute_lookup_hash, compute_verify_hash, generate_api_key, get_current_org
 from api.database import get_db
 from api.models import ApiKey, Organization
+from api.rate_limit import org_create_limiter
 from api.schemas import ApiKeyCreate, ApiKeyResponse, OrganizationCreate, OrganizationResponse
+from api.utils import _ts
 
 router = APIRouter(tags=["Organizations"])
 
 
-def _ts() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 @router.post("/organizations", response_model=OrganizationResponse, status_code=201)
-def create_organization(body: OrganizationCreate, db: Session = Depends(get_db)):
+def create_organization(
+    body: OrganizationCreate,
+    db: Session = Depends(get_db),
+    _rl: None = Depends(org_create_limiter),
+):
     """
     Register a new organization with Verix.
 
@@ -62,13 +66,18 @@ def create_api_key(
     org_id: str,
     body: ApiKeyCreate,
     db: Session = Depends(get_db),
+    authorization: str = Header(default=None, alias="Authorization"),
 ):
     """
     Generate a new API key for the organization.
 
-    This endpoint is intentionally unauthenticated to solve the bootstrap
-    problem (you need a key before you can authenticate). The raw key is
-    returned ONCE and never stored — if lost, generate a new key.
+    First key (bootstrap): unauthenticated. Solves the chicken-and-egg
+    problem — you need a key before you can authenticate.
+
+    Subsequent keys: requires a valid Bearer token belonging to this org.
+    This prevents any party that discovers an org_id from minting keys.
+
+    The raw key is returned ONCE and never stored — if lost, generate a new key.
     """
     org = (
         db.query(Organization)
@@ -94,6 +103,43 @@ def create_api_key(
                 "timestamp": _ts(),
             },
         )
+
+    # Check if org already has at least one non-revoked key.
+    # If yes, this is not the first-key bootstrap — require authentication.
+    existing_key = (
+        db.query(ApiKey)
+        .filter(ApiKey.org_id == org_id, ApiKey.revoked == False)  # noqa: E712
+        .first()
+    )
+
+    if existing_key is not None:
+        # Not bootstrap — authenticate and verify the caller owns this org.
+        if not authorization:
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error_code": "AUTH_REQUIRED",
+                    "message": (
+                        "This organization already has API keys. "
+                        "Provide a valid Bearer token to create additional keys."
+                    ),
+                    "timestamp": _ts(),
+                },
+            )
+        # Re-use the standard dependency inline.
+        try:
+            authenticated_org = get_current_org(authorization=authorization, db=db)
+        except HTTPException:
+            raise
+        if authenticated_org.id != org_id:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error_code": "FORBIDDEN",
+                    "message": "You can only create API keys for your own organization",
+                    "timestamp": _ts(),
+                },
+            )
 
     raw_key = generate_api_key()
 

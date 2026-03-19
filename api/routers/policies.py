@@ -7,23 +7,19 @@ my agents to initiate) policies are evaluated by the bilateral policy engine
 on every authorize call.
 """
 
-import uuid
-from datetime import datetime, timezone
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from api.auth import get_current_org
 from api.database import get_db
 from api.models import Policy
-from api.schemas import PolicyCreate, PolicyResponse
+from api.schemas import PolicyCreate, PolicyListResponse, PolicyResponse
+from api.utils import _ts
+import uuid
 
 router = APIRouter(prefix="/policies", tags=["Policies"])
-
-
-def _ts() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @router.post("", response_model=PolicyResponse, status_code=201)
@@ -57,14 +53,42 @@ def create_policy(
     return PolicyResponse.from_orm_model(policy)
 
 
-@router.get("", response_model=List[PolicyResponse])
+@router.get("", response_model=PolicyListResponse)
 def list_policies(
     db: Session = Depends(get_db),
     org=Depends(get_current_org),
+    limit: int = Query(default=50, ge=1, le=200, description="Max results to return"),
+    offset: int = Query(default=0, ge=0, description="Number of results to skip"),
+    direction: str = Query(default=None, description="Filter by direction: inbound or outbound"),
 ):
-    """Return all policies for the authenticated organization."""
-    policies = db.query(Policy).filter(Policy.org_id == org.id).all()
-    return [PolicyResponse.from_orm_model(p) for p in policies]
+    """
+    Return policies for the authenticated organization.
+
+    Supports pagination via limit/offset and optional direction filtering.
+    """
+    query = db.query(Policy).filter(Policy.org_id == org.id)
+
+    if direction is not None:
+        if direction not in ("inbound", "outbound"):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "INVALID_DIRECTION",
+                    "message": "direction must be 'inbound' or 'outbound'",
+                    "timestamp": _ts(),
+                },
+            )
+        query = query.filter(Policy.direction == direction)
+
+    total = query.count()
+    policies = query.order_by(Policy.created_at.desc()).offset(offset).limit(limit).all()
+
+    return PolicyListResponse(
+        total=total,
+        limit=limit,
+        offset=offset,
+        policies=[PolicyResponse.from_orm_model(p) for p in policies],
+    )
 
 
 @router.delete("/{policy_id}", status_code=204)

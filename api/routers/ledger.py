@@ -16,8 +16,10 @@ JTI replay prevention:
   preventing one token from opening multiple ledger entries.
 """
 
+import threading
 import uuid
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException
@@ -44,12 +46,23 @@ from api.schemas import (
     MerkleProofStep,
     MerkleRootResponse,
 )
+from api.utils import _ts
 
 router = APIRouter(prefix="/ledger", tags=["Ledger"])
 
+# ---------------------------------------------------------------------------
+# Per-org-pair chain hash mutex
+# Prevents race conditions when two concurrent ledger_start calls for the
+# same org pair both read the same prev_chain_hash.
+# ---------------------------------------------------------------------------
+_chain_locks: dict[tuple, threading.Lock] = defaultdict(threading.Lock)
+_chain_locks_meta = threading.Lock()
 
-def _ts() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _get_chain_lock(init_org: str, recv_org: str) -> threading.Lock:
+    key = (init_org, recv_org)
+    with _chain_locks_meta:
+        return _chain_locks[key]
 
 
 def _decode_token(token: str) -> dict:
@@ -182,54 +195,58 @@ def ledger_start(
             },
         )
 
-    # --- Compute chain hash and leaf hash ---
-    entry_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc)
+    # --- Compute chain hash and leaf hash (serialized per org pair) ---
+    # The chain lock prevents two concurrent requests from reading the same
+    # prev_chain_hash and producing a broken chain sequence.
+    with _get_chain_lock(init_agent.org_id, recv_agent.org_id):
+        entry_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
 
-    prev_hash = get_prev_chain_hash(db, init_agent.org_id, recv_agent.org_id)
+        prev_hash = get_prev_chain_hash(db, init_agent.org_id, recv_agent.org_id)
 
-    entry_fields = {
-        "id": entry_id,
-        "initiating_agent_id": body.initiating_agent_id,
-        "receiving_agent_id": body.receiving_agent_id,
-        "initiating_org_id": init_agent.org_id,
-        "receiving_org_id": recv_agent.org_id,
-        "task_type": body.task_type,
-        "task_params_hash": body.task_params_hash or "",
-        "auth_token_id": jti,
-        "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    chain_hash = calculate_chain_hash(entry_fields, prev_hash)
-    leaf_hash = compute_leaf_hash(entry_fields)
+        entry_fields = {
+            "id": entry_id,
+            "initiating_agent_id": body.initiating_agent_id,
+            "receiving_agent_id": body.receiving_agent_id,
+            "initiating_org_id": init_agent.org_id,
+            "receiving_org_id": recv_agent.org_id,
+            "task_type": body.task_type,
+            "task_params_hash": body.task_params_hash or "",
+            "auth_token_id": jti,
+            "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        chain_hash = calculate_chain_hash(entry_fields, prev_hash)
+        leaf_hash = compute_leaf_hash(entry_fields)
 
-    # --- Record JTI as used (replay prevention) ---
-    token_exp = decoded.get("exp")
-    if token_exp:
-        token_expires_at = datetime.fromtimestamp(token_exp, tz=timezone.utc)
-    else:
-        from datetime import timedelta
-        token_expires_at = now + timedelta(minutes=15)
+        # --- Record JTI as used and persist ledger entry atomically ---
+        token_exp = decoded.get("exp")
+        token_expires_at = (
+            datetime.fromtimestamp(token_exp, tz=timezone.utc)
+            if token_exp
+            else now + timedelta(minutes=15)
+        )
 
-    db.add(UsedToken(jti=jti, expires_at=token_expires_at))
+        db.add(UsedToken(jti=jti, expires_at=token_expires_at))
 
-    # --- Persist ledger entry ---
-    entry = LedgerEntry(
-        id=entry_id,
-        initiating_agent_id=body.initiating_agent_id,
-        receiving_agent_id=body.receiving_agent_id,
-        initiating_org_id=init_agent.org_id,
-        receiving_org_id=recv_agent.org_id,
-        task_type=body.task_type,
-        task_params_hash=body.task_params_hash,
-        auth_token_id=jti,
-        started_at=now,
-        outcome="pending",
-        chain_hash=chain_hash,
-        leaf_hash=leaf_hash,
-    )
-    db.add(entry)
-    db.commit()
-    db.refresh(entry)
+        entry = LedgerEntry(
+            id=entry_id,
+            initiating_agent_id=body.initiating_agent_id,
+            receiving_agent_id=body.receiving_agent_id,
+            initiating_org_id=init_agent.org_id,
+            receiving_org_id=recv_agent.org_id,
+            task_type=body.task_type,
+            task_params_hash=body.task_params_hash,
+            auth_token_id=jti,
+            started_at=now,
+            outcome="pending",
+            chain_hash=chain_hash,
+            leaf_hash=leaf_hash,
+        )
+        db.add(entry)
+        # Single commit ensures UsedToken and LedgerEntry are written atomically.
+        # If this commit fails, neither row is persisted and the token remains unused.
+        db.commit()
+        db.refresh(entry)
 
     return LedgerStartResponse(
         transaction_id=entry.id,

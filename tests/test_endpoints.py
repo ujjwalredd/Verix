@@ -415,7 +415,9 @@ def test_list_policies(client):
 
     r = client.get("/policies", headers=auth_headers(key))
     assert r.status_code == 200
-    assert len(r.json()) == 2
+    body = r.json()
+    assert body["total"] == 2
+    assert len(body["policies"]) == 2
 
 
 def test_delete_policy(client):
@@ -434,7 +436,7 @@ def test_delete_policy(client):
 
     # Confirm it's gone
     r3 = client.get("/policies", headers=auth_headers(key))
-    ids = [p["id"] for p in r3.json()]
+    ids = [p["id"] for p in r3.json()["policies"]]
     assert policy_id not in ids
 
 
