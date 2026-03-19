@@ -1,0 +1,137 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "verix.fullname" . }}
+  labels:
+    {{- include "verix.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "verix.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Roll pods when the ConfigMap changes
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "verix.selectorLabels" . | nindent 8 }}
+    spec:
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: verix
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "verix.fullname" . }}-config
+          env:
+            # Secrets injected individually from the Kubernetes Secret
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: REDIS_URL
+                  optional: true
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: JWT_SECRET_KEY
+            - name: API_KEY_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: API_KEY_SALT
+            - name: CERTIFICATE_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: CERTIFICATE_PRIVATE_KEY
+            - name: CERTIFICATE_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: CERTIFICATE_PUBLIC_KEY
+            - name: CERTIFICATE_MLDSA_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: CERTIFICATE_MLDSA_PRIVATE_KEY
+            - name: CERTIFICATE_MLDSA_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: CERTIFICATE_MLDSA_PUBLIC_KEY
+            - name: NODE_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: NODE_PRIVATE_KEY
+            - name: NODE_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "verix.secretName" . }}
+                  key: NODE_PUBLIC_KEY
+          startupProbe:
+            {{- toYaml .Values.startupProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: keys
+              mountPath: /data/keys
+            - name: audit
+              mountPath: /data/audit
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: keys
+          {{- if .Values.persistence.keys.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "verix.fullname" . }}-keys
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: audit
+          {{- if .Values.persistence.audit.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "verix.fullname" . }}-audit
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        # Writable /tmp needed by some Python libraries even in readOnlyRootFilesystem mode
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

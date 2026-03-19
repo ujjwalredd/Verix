@@ -1,0 +1,15 @@
+apiVersion: v2
+name: verix
+description: Cryptographic trust infrastructure for cross-organizational AI agent communication
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - ai-agents
+  - trust
+  - federation
+  - cryptography
+  - security
+maintainers:
+  - name: Verix Contributors
+home: https://github.com/verix/verix

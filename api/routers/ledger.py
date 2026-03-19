@@ -26,9 +26,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from api.audit import audit
 from api.auth import get_current_org
 from api.config import settings
 from api.database import get_db
+from api.metrics import ledger_entries_total
 from api.ledger_utils import (
     calculate_chain_hash,
     compute_leaf_hash,
@@ -91,12 +93,12 @@ def _decode_token(token: str) -> dict:
                 "timestamp": _ts(),
             },
         )
-    except jwt.InvalidTokenError as exc:
+    except jwt.InvalidTokenError:
         raise HTTPException(
             status_code=400,
             detail={
                 "error_code": "INVALID_TOKEN",
-                "message": f"Invalid authorization token: {exc}",
+                "message": "Invalid authorization token",
                 "timestamp": _ts(),
             },
         )
@@ -285,6 +287,16 @@ def ledger_start(
             )
         db.refresh(entry)
 
+    ledger_entries_total.inc()
+    audit(
+        "ledger_entry_started",
+        transaction_id=entry.id,
+        initiating_org_id=init_agent.org_id,
+        receiving_org_id=recv_agent.org_id,
+        task_type=body.task_type,
+        jti=jti,
+    )
+
     return LedgerStartResponse(
         transaction_id=entry.id,
         chain_hash=entry.chain_hash,
@@ -345,6 +357,14 @@ def ledger_complete(
     entry.artifacts_hash = body.artifacts_hash
     db.commit()
     db.refresh(entry)
+
+    audit(
+        "ledger_entry_completed",
+        transaction_id=entry.id,
+        initiating_org_id=entry.initiating_org_id,
+        receiving_org_id=entry.receiving_org_id,
+        outcome=body.outcome,
+    )
 
     return LedgerCompleteResponse(
         transaction_id=entry.id,

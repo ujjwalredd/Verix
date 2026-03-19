@@ -16,9 +16,11 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from api.audit import audit
 from api.auth import get_current_org
 from api.crypto import generate_certificate, verify_certificate
 from api.database import get_db
+from api.metrics import agents_registered_total, agents_revoked_total
 from api.models import Agent, Organization
 from api.rate_limit import agent_verify_limiter
 from api.schemas import (
@@ -95,6 +97,10 @@ def register_agent(
     db.add(agent)
     db.commit()
     db.refresh(agent)
+
+    agents_registered_total.inc()
+    audit("agent_registered", org_id=org.id, agent_id=agent.id, agent_name=agent.name,
+          trust_level=agent.trust_level)
 
     return AgentResponse(
         agent_id=agent.id,
@@ -255,10 +261,14 @@ def revoke_agent(
         )
 
     agent.status = "revoked"
+    revoked_at = datetime.now(timezone.utc)
     db.commit()
+
+    agents_revoked_total.inc()
+    audit("agent_revoked", org_id=org.id, agent_id=agent.id, agent_name=agent.name)
 
     return AgentRevokeResponse(
         agent_id=agent.id,
         status="revoked",
-        revoked_at=datetime.now(timezone.utc),
+        revoked_at=revoked_at,
     )

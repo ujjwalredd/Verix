@@ -143,7 +143,7 @@ class AgentRevokeResponse(BaseModel):
 class AuthorizeRequest(BaseModel):
     initiating_agent_id: str
     receiving_agent_id: str
-    task_type: str
+    task_type: str = Field(max_length=200)
 
 
 class AuthorizeResponse(BaseModel):
@@ -160,11 +160,11 @@ class AuthorizeResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class LedgerStartRequest(BaseModel):
-    token: str
+    token: str = Field(max_length=2048)
     initiating_agent_id: str
     receiving_agent_id: str
-    task_type: str
-    task_params_hash: Optional[str] = None
+    task_type: str = Field(max_length=200)
+    task_params_hash: Optional[str] = Field(default=None, max_length=256)
 
 
 class LedgerStartResponse(BaseModel):

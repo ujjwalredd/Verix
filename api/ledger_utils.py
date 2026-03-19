@@ -29,7 +29,6 @@ from datetime import timezone
 from typing import List
 
 from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 
@@ -121,21 +120,22 @@ def get_prev_chain_hash(
        keyed by a stable hash of the org pair, ensuring mutual exclusion even
        before the first row is inserted.
 
-    SQLite raises OperationalError for unknown functions, so the advisory lock
-    attempt is silently skipped for SQLite deployments. The threading lock in
-    ledger.py is sufficient for single-process SQLite.
+    SQLite does not have pg_advisory_xact_lock. Rather than catching
+    OperationalError (which would also swallow genuine PostgreSQL connection
+    failures), we gate on the database URL — only PostgreSQL gets the advisory
+    lock call. The threading lock in ledger.py is sufficient for single-process
+    SQLite.
     """
+    from api.config import settings
     from api.models import LedgerEntry
 
     # Acquire a PostgreSQL transaction-scoped advisory lock for this org pair.
-    # Skipped silently on SQLite (OperationalError: no such function).
-    try:
+    # Only attempted on PostgreSQL — avoids swallowing real connection errors.
+    if "postgresql" in settings.DATABASE_URL.lower():
         db.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": _pg_advisory_key(initiating_org_id, receiving_org_id)},
         )
-    except OperationalError:
-        pass  # Non-PostgreSQL backend — threading lock is sufficient
 
     last = (
         db.query(LedgerEntry)

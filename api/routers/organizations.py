@@ -15,6 +15,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
+from api.audit import audit
 from api.auth import compute_lookup_hash, compute_verify_hash, generate_api_key, get_current_org
 from api.database import get_db
 from api.models import ApiKey, Organization
@@ -54,6 +55,7 @@ def create_organization(
     db.add(org)
     db.commit()
     db.refresh(org)
+    audit("org_created", org_id=org.id, org_name=org.name, industry=org.industry)
     return org
 
 
@@ -153,6 +155,7 @@ def create_api_key(
     db.add(api_key)
     db.commit()
     db.refresh(api_key)
+    audit("api_key_created", org_id=org_id, key_id=api_key.id, key_name=api_key.name)
 
     return ApiKeyResponse(
         key_id=api_key.id,

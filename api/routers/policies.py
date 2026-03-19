@@ -12,12 +12,14 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+import uuid
+
+from api.audit import audit
 from api.auth import get_current_org
 from api.database import get_db
 from api.models import Policy
 from api.schemas import PolicyCreate, PolicyListResponse, PolicyResponse
 from api.utils import _ts
-import uuid
 
 router = APIRouter(prefix="/policies", tags=["Policies"])
 
@@ -50,6 +52,10 @@ def create_policy(
     db.add(policy)
     db.commit()
     db.refresh(policy)
+
+    audit("policy_created", org_id=org.id, policy_id=policy.id,
+          direction=body.direction, task_type=body.task_type)
+
     return PolicyResponse.from_orm_model(policy)
 
 
@@ -119,5 +125,11 @@ def delete_policy(
                 "timestamp": _ts(),
             },
         )
+    policy_id_copy = policy.id
+    policy_direction = policy.direction
+    policy_task_type = policy.task_type
     db.delete(policy)
     db.commit()
+
+    audit("policy_deleted", org_id=org.id, policy_id=policy_id_copy,
+          direction=policy_direction, task_type=policy_task_type)

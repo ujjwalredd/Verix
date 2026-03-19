@@ -257,6 +257,7 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
     Returns the Agent ORM object, or None if required fields are missing.
     """
     from api.models import Agent, Organization
+    from api.crypto import verify_certificate
 
     # --- Validate required fields before any bare access (fix: KeyError → None) ---
     agent_id = data.get("agent_id")
@@ -268,6 +269,17 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
             "Peer %s returned federated agent response missing required fields "
             "(agent_id=%r, org_id=%r, certificate present=%s)",
             peer_node_url, agent_id, org_id, cert is not None,
+        )
+        return None
+
+    # --- Cryptographically verify certificate before caching ---
+    # A rogue peer could return a cert with an invalid signature. Caching it
+    # would let unsigned agents pass subsequent authorize() cert checks.
+    cert_valid, cert_reason = verify_certificate(cert)
+    if not cert_valid:
+        logger.warning(
+            "Peer %s returned federated agent %s with invalid certificate: %s — not caching",
+            peer_node_url, agent_id, cert_reason,
         )
         return None
 
@@ -286,12 +298,32 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
     # Ensure the remote org exists locally as a shadow record
     org = db.query(Organization).filter(Organization.id == org_id).first()
     if org is None:
+        raw_org_name = data.get("org_name", f"Federated Org ({org_id[:8]})")
         org = Organization(
             id=org_id,
-            name=data.get("org_name", f"Federated Org ({org_id[:8]})"),
+            name=str(raw_org_name)[:200] if raw_org_name else f"Federated Org ({org_id[:8]})",
             status="federated",
         )
         db.add(org)
+
+    # --- Sanitize peer-supplied values before writing to the DB ---
+    # A rogue peer can return arbitrary values; these are the attack vectors:
+    #   capabilities: strip commas from each capability to prevent injection of
+    #     fake capabilities when the comma-separated string is re-parsed
+    #   trust_level: clamp to [1, 5] — a value of 99 would pass every policy check
+    #   name: truncate to 200 chars — unbounded string causes index/column overflow
+    raw_caps = data.get("capabilities", [])
+    if not isinstance(raw_caps, list):
+        raw_caps = []
+    sanitized_caps = ",".join(
+        cap.replace(",", "").strip()
+        for cap in raw_caps
+        if isinstance(cap, str) and cap.strip()
+    )
+    raw_trust = data.get("trust_level", 1)
+    sanitized_trust = max(1, min(5, int(raw_trust) if isinstance(raw_trust, (int, float)) else 1))
+    raw_name = data.get("name", agent_id)
+    sanitized_name = str(raw_name)[:200] if raw_name else agent_id
 
     # Upsert the agent
     agent = db.query(Agent).filter(Agent.id == agent_id).first()
@@ -299,9 +331,9 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
         agent = Agent(
             id=agent_id,
             org_id=org_id,
-            name=data.get("name", agent_id),
-            capabilities=",".join(data.get("capabilities", [])),
-            trust_level=data.get("trust_level", 1),
+            name=sanitized_name,
+            capabilities=sanitized_caps,
+            trust_level=sanitized_trust,
             certificate=cert_json_str,
             cert_hash=cert_hash,
             expires_at=expires_at,
@@ -315,8 +347,8 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
             agent.certificate = cert_json_str
             agent.cert_hash = cert_hash
             agent.expires_at = expires_at
-            agent.trust_level = data.get("trust_level", agent.trust_level)
-            agent.capabilities = ",".join(data.get("capabilities", []))
+            agent.trust_level = sanitized_trust
+            agent.capabilities = sanitized_caps
             logger.info("Refreshed federated agent %s from %s", agent_id, peer_node_url)
 
     db.commit()

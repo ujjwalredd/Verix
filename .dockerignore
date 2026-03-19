@@ -1,0 +1,58 @@
+# Version control
+.git
+.gitignore
+
+# Python artifacts
+__pycache__
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv
+venv
+env
+ENV
+
+# Development databases (never bake into image)
+*.db
+*.sqlite
+*.sqlite3
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+tests/
+
+# Local config and secrets (must be injected at runtime, not baked in)
+.env
+.env.*
+keys.env
+
+# IDE and OS files
+.idea/
+.vscode/
+*.DS_Store
+Thumbs.db
+
+# Claude Code context
+.claude/
+
+# Documentation (not needed in image)
+*.md
+docs/
+
+# Docker files (not needed inside the image itself)
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# Helm charts
+helm/

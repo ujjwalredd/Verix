@@ -37,13 +37,15 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from api.audit import audit
 from api.auth import get_current_org
 from api.config import settings
 from api.crypto import verify_certificate
 from api.database import get_db
+from api.metrics import tokens_issued_total
 from api.models import Agent
 from api.policy_engine import evaluate_policies
-from api.rate_limit import authorize_org_limiter
+from api.rate_limit import authorize_ip_limiter, authorize_org_limiter
 from api.schemas import AuthorizeRequest, AuthorizeResponse
 from api.utils import _ts
 
@@ -95,6 +97,7 @@ def authorize_interaction(
     body: AuthorizeRequest,
     db: Session = Depends(get_db),
     org=Depends(get_current_org),
+    _rl: None = Depends(authorize_ip_limiter),
 ):
     """
     Authorize a cross-organizational agent interaction.
@@ -240,6 +243,21 @@ def authorize_interaction(
             error_code="RECEIVING_CERT_INVALID",
         )
 
+    # --- Certificate binding check ---
+    # Prevents substitution attacks: cert issued for agent A must not authorize agent B.
+    if init_cert.get("agent_id") != initiating_agent.id:
+        return AuthorizeResponse(
+            authorized=False,
+            reason="Initiating agent certificate is not bound to the correct agent ID",
+            error_code="INITIATING_CERT_MISMATCH",
+        )
+    if recv_cert.get("agent_id") != receiving_agent.id:
+        return AuthorizeResponse(
+            authorized=False,
+            reason="Receiving agent certificate is not bound to the correct agent ID",
+            error_code="RECEIVING_CERT_MISMATCH",
+        )
+
     # --- Bilateral policy evaluation ---
     approved, policy_reason = evaluate_policies(
         db=db,
@@ -267,12 +285,27 @@ def authorize_interaction(
         capabilities=capabilities,
     )
 
+    tokens_issued_total.inc()
+    audit(
+        "token_issued",
+        org_id=org.id,
+        initiating_agent_id=body.initiating_agent_id,
+        receiving_agent_id=body.receiving_agent_id,
+        task_type=task_type,
+        jti=jti,
+    )
+
+    no_policy_warning = (
+        " WARNING: no policies are configured for this interaction — all requests are approved by default."
+        if "No policies configured" in policy_reason
+        else ""
+    )
     return AuthorizeResponse(
         authorized=True,
         token=token,
         expires_at=exp,
         message=(
             f"Interaction authorized. Token valid for 15 minutes. "
-            f"Token ID (jti): {jti}"
+            f"Token ID (jti): {jti}{no_policy_warning}"
         ),
     )

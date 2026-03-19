@@ -1,0 +1,64 @@
+# Development Docker Compose — zero-friction local setup.
+#
+# Uses SQLite (no PostgreSQL to spin up) and auto-generates cryptographic
+# keys on first run. Logs are human-readable text format.
+#
+# Usage:
+#   docker compose -f docker-compose.dev.yml up
+#
+# The auto-generated keys are written to the `verix_keys` volume on first
+# boot. On subsequent runs the same keys are reused.
+
+version: "3.9"
+
+services:
+  verix:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: verix:dev
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite — no external database needed for local development
+      DATABASE_URL: "sqlite:////data/db/agentscan.db"
+
+      # Auto-generate all cryptographic keys on first run
+      AUTO_GENERATE_KEYS: "true"
+      KEY_STORAGE_PATH: "/data/keys"
+
+      # Dev-friendly log format
+      LOG_FORMAT: "text"
+      LOG_LEVEL: "DEBUG"
+
+      # Metrics and tracing (OTel disabled by default in dev)
+      METRICS_ENABLED: "true"
+      OTEL_ENABLED: "false"
+
+      # Audit log to stdout in dev
+      AUDIT_LOG_FILE: ""
+
+      # No Redis in dev — use in-process rate limiter
+      REDIS_URL: ""
+
+      # Federation: allow private IPs so two dev nodes can talk on localhost
+      # NEVER set this to true in production.
+      FEDERATION_ALLOW_PRIVATE_IPS: "true"
+
+      # Workers=1 in dev (SQLite does not support multi-writer concurrency)
+      WORKERS: "1"
+    volumes:
+      - verix_dev_keys:/data/keys
+      - verix_dev_db:/data/db
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/readiness')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+volumes:
+  verix_dev_keys:
+  verix_dev_db:

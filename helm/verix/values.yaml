@@ -1,0 +1,137 @@
+# Default values for the Verix Helm chart.
+# Override per-environment in values-prod.yaml or with --set flags.
+
+replicaCount: 2
+
+image:
+  repository: verix
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# ── Service ────────────────────────────────────────────────────────────────────
+service:
+  type: ClusterIP
+  port: 8000
+
+# ── Ingress ────────────────────────────────────────────────────────────────────
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: verix.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: verix-tls
+      hosts:
+        - verix.example.com
+
+# ── Resources ──────────────────────────────────────────────────────────────────
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+# ── Horizontal Pod Autoscaler ──────────────────────────────────────────────────
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+# ── Probes ─────────────────────────────────────────────────────────────────────
+startupProbe:
+  httpGet:
+    path: /startup
+    port: 8000
+  failureThreshold: 30
+  periodSeconds: 5
+
+readinessProbe:
+  httpGet:
+    path: /readiness
+    port: 8000
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  failureThreshold: 3
+
+livenessProbe:
+  httpGet:
+    path: /health
+    port: 8000
+  initialDelaySeconds: 30
+  periodSeconds: 30
+  failureThreshold: 3
+
+# ── Environment ────────────────────────────────────────────────────────────────
+env:
+  LOG_FORMAT: "json"
+  LOG_LEVEL: "INFO"
+  METRICS_ENABLED: "true"
+  OTEL_ENABLED: "false"
+  OTEL_SERVICE_NAME: "verix"
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""
+  AUDIT_LOG_FILE: "/data/audit/audit.log"
+  AUTO_GENERATE_KEYS: "false"
+  KEY_STORAGE_PATH: "/data/keys"
+  WORKERS: "1"
+  FEDERATION_ALLOW_PRIVATE_IPS: "false"
+  DB_POOL_SIZE: "10"
+  DB_MAX_OVERFLOW: "20"
+  DB_POOL_TIMEOUT: "30"
+
+# ── Secrets ────────────────────────────────────────────────────────────────────
+# Name of an existing Kubernetes Secret containing Verix secrets.
+# The secret must have these keys:
+#   DATABASE_URL, REDIS_URL, JWT_SECRET_KEY, API_KEY_SALT,
+#   CERTIFICATE_PRIVATE_KEY, CERTIFICATE_PUBLIC_KEY,
+#   CERTIFICATE_MLDSA_PRIVATE_KEY, CERTIFICATE_MLDSA_PUBLIC_KEY,
+#   NODE_PRIVATE_KEY, NODE_PUBLIC_KEY
+existingSecret: ""
+
+# ── Persistence ────────────────────────────────────────────────────────────────
+persistence:
+  keys:
+    enabled: true
+    storageClass: ""
+    size: 100Mi
+  audit:
+    enabled: true
+    storageClass: ""
+    size: 10Gi
+
+# ── Pod settings ───────────────────────────────────────────────────────────────
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+
+nodeSelector: {}
+tolerations: []
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - verix
+          topologyKey: kubernetes.io/hostname

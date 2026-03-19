@@ -32,7 +32,7 @@ from api.database import get_db
 from api.ledger_utils import compute_merkle_root, get_org_pair_leaf_hashes
 from api.models import Agent, Organization
 from api.node import build_node_info, get_node_id, sign_payload
-from api.rate_limit import federation_agent_limiter, federation_merkle_limiter
+from api.rate_limit import federation_agent_limiter, federation_merkle_limiter, well_known_limiter
 from api.schemas import FederatedAgentResponse, MerkleRootSignedResponse, NodeInfoResponse
 from api.utils import _ts
 
@@ -42,7 +42,10 @@ router = APIRouter(tags=["Federation"])
 
 
 @router.get("/.well-known/verix", response_model=NodeInfoResponse)
-def well_known_verix(db: Session = Depends(get_db)):
+def well_known_verix(
+    db: Session = Depends(get_db),
+    _rl: None = Depends(well_known_limiter),
+):
     """
     Node discovery document. Public — no authentication required.
 

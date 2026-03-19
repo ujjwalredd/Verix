@@ -37,6 +37,7 @@ import base64
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Dict, Any, Tuple
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -52,28 +53,32 @@ from dilithium_py.ml_dsa import ML_DSA_65
 _SIGNATURE_FIELDS = {"signature_ed25519", "signature_mldsa65", "signature_alg"}
 
 
+@lru_cache(maxsize=1)
 def load_private_key() -> Ed25519PrivateKey:
-    """Load Ed25519 private key from config (base64-encoded PEM)."""
+    """Load Ed25519 private key from config (base64-encoded PEM). Cached after first call."""
     from api.config import settings
     pem_bytes = base64.b64decode(settings.CERTIFICATE_PRIVATE_KEY)
     return serialization.load_pem_private_key(pem_bytes, password=None)
 
 
+@lru_cache(maxsize=1)
 def load_public_key() -> Ed25519PublicKey:
-    """Load Ed25519 public key from config (base64-encoded PEM)."""
+    """Load Ed25519 public key from config (base64-encoded PEM). Cached after first call."""
     from api.config import settings
     pem_bytes = base64.b64decode(settings.CERTIFICATE_PUBLIC_KEY)
     return serialization.load_pem_public_key(pem_bytes)
 
 
+@lru_cache(maxsize=1)
 def load_mldsa_private_key() -> bytes:
-    """Load ML-DSA-65 secret key from config (base64-encoded raw bytes)."""
+    """Load ML-DSA-65 secret key from config (base64-encoded raw bytes). Cached after first call."""
     from api.config import settings
     return base64.b64decode(settings.CERTIFICATE_MLDSA_PRIVATE_KEY)
 
 
+@lru_cache(maxsize=1)
 def load_mldsa_public_key() -> bytes:
-    """Load ML-DSA-65 public key from config (base64-encoded raw bytes)."""
+    """Load ML-DSA-65 public key from config (base64-encoded raw bytes). Cached after first call."""
     from api.config import settings
     return base64.b64decode(settings.CERTIFICATE_MLDSA_PUBLIC_KEY)
 

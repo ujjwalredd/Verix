@@ -22,6 +22,7 @@ Per-policy evaluation order (fail-fast on first violation):
 from datetime import datetime, timedelta, timezone
 from typing import Tuple
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 
@@ -94,14 +95,24 @@ def _evaluate_single_policy(
             ),
         )
 
-    # --- 4. Rate limit: count ledger entries in the past hour for this org pair ---
+    # --- 4. Rate limit: count entries started in the last hour OR currently pending.
+    #
+    # Counting only the time window can be bypassed by token-hoarding: calling
+    # /authorize N times before any /ledger/start so all checks see 0 entries.
+    # Including outcome=="pending" entries (in-flight interactions regardless of
+    # age) closes this window — pending entries represent consumed tokens that
+    # have not yet been committed to the ledger.
     one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+
     interaction_count = (
         db.query(LedgerEntry)
         .filter(
             LedgerEntry.initiating_org_id == initiating_org_id,
             LedgerEntry.receiving_org_id == receiving_org_id,
-            LedgerEntry.started_at >= one_hour_ago,
+            or_(
+                LedgerEntry.started_at >= one_hour_ago,
+                LedgerEntry.outcome == "pending",
+            ),
         )
         .count()
     )
@@ -172,5 +183,8 @@ def evaluate_policies(
         )
         if not passed:
             return False, f"Initiating organization outbound policy rejected: {reason}"
+
+    if not inbound_policies and not outbound_policies:
+        return True, "No policies configured — interaction approved by default"
 
     return True, "All policy checks passed"

@@ -26,10 +26,12 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from api.audit import audit
 from api.auth import get_current_org
 from api.database import get_db
 from api.federation_client import discover_node, sync_merkle_root
 from api.models import PeerNode
+from api.rate_limit import peer_manage_limiter
 from api.ssrf import validate_peer_url
 from api.schemas import (
     MerkleSyncResponse,
@@ -46,6 +48,7 @@ router = APIRouter(prefix="/peers", tags=["Federation"])
 def discover_peer(
     node_url: str = Query(..., description="Public URL of the peer node"),
     org=Depends(get_current_org),
+    _rl: None = Depends(peer_manage_limiter),
 ):
     """
     Fetch and preview a peer node's /.well-known/verix document.
@@ -98,6 +101,7 @@ def add_peer(
     body: PeerNodeCreate,
     db: Session = Depends(get_db),
     org=Depends(get_current_org),
+    _rl: None = Depends(peer_manage_limiter),
 ):
     """
     Add a trusted peer node.
@@ -181,6 +185,16 @@ def add_peer(
     db.add(peer)
     db.commit()
     db.refresh(peer)
+
+    audit(
+        "peer_added",
+        org_id=org.id,
+        peer_id=peer.id,
+        node_url=peer.node_url,
+        node_id=peer.node_id,
+        verified=peer.verified,
+    )
+
     return peer
 
 
@@ -210,8 +224,18 @@ def remove_peer(
                 "timestamp": _ts(),
             },
         )
+    removed_node_url = peer.node_url
+    removed_node_id = peer.node_id
     db.delete(peer)
     db.commit()
+
+    audit(
+        "peer_removed",
+        org_id=org.id,
+        peer_id=peer_id,
+        node_url=removed_node_url,
+        node_id=removed_node_id,
+    )
 
 
 @router.post("/{peer_id}/verify", response_model=PeerNodeResponse)
@@ -239,6 +263,15 @@ def mark_peer_verified(
     peer.verified = True
     db.commit()
     db.refresh(peer)
+
+    audit(
+        "peer_verified",
+        org_id=org.id,
+        peer_id=peer.id,
+        node_url=peer.node_url,
+        node_id=peer.node_id,
+    )
+
     return peer
 
 
