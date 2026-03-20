@@ -44,7 +44,7 @@ class Agent(Base):
     trust_level = Column(Integer, nullable=False, default=1)
     certificate = Column(Text, nullable=True)        # full cert JSON as string
     cert_hash = Column(Text, unique=True, nullable=True)
-    status = Column(String, default="active", nullable=False)
+    status = Column(String, default="active", nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -75,8 +75,8 @@ class LedgerEntry(Base):
     )
 
     id = Column(String, primary_key=True, default=_new_uuid)
-    initiating_agent_id = Column(String, ForeignKey("agents.id"), nullable=False)
-    receiving_agent_id = Column(String, ForeignKey("agents.id"), nullable=False)
+    initiating_agent_id = Column(String, ForeignKey("agents.id"), nullable=False, index=True)
+    receiving_agent_id = Column(String, ForeignKey("agents.id"), nullable=False, index=True)
     initiating_org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
     receiving_org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
     task_type = Column(String, nullable=False)
@@ -121,7 +121,7 @@ class ApiKey(Base):
     __tablename__ = "api_keys"
 
     id = Column(String, primary_key=True, default=_new_uuid)
-    org_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+    org_id = Column(String, ForeignKey("organizations.id"), nullable=False, index=True)
     name = Column(String, nullable=False)
     key_lookup_hash = Column(Text, unique=True, nullable=False, index=True)  # HMAC-SHA256, for fast DB lookup
     key_hash = Column(Text, nullable=False)                                   # Argon2id, for verification
@@ -170,6 +170,6 @@ class UsedToken(Base):
     __tablename__ = "used_tokens"
 
     id = Column(String, primary_key=True, default=_new_uuid)
-    jti = Column(String, unique=True, nullable=False, index=True)
+    jti = Column(String(36), unique=True, nullable=False, index=True)
     used_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)

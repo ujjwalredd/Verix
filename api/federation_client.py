@@ -50,13 +50,20 @@ from api.ssrf import resolve_safe_url
 
 logger = logging.getLogger("verix.federation")
 
-# Timeout for a single outbound federation HTTP call
-_TIMEOUT = 10  # seconds
 
-# Total wall-clock budget for lookup_agent_from_peers across all peers.
-# Prevents a flood of slow/unreachable peers from blocking an authorize request
-# indefinitely (worst case without this: len(peers) × _TIMEOUT seconds).
-_PEER_LOOKUP_BUDGET = 30  # seconds
+def _request_timeout() -> int:
+    from api.config import settings
+    return settings.FEDERATION_REQUEST_TIMEOUT
+
+
+def _peer_lookup_budget() -> int:
+    from api.config import settings
+    return settings.FEDERATION_PEER_LOOKUP_BUDGET
+
+
+def _max_response_bytes() -> int:
+    from api.config import settings
+    return settings.FEDERATION_MAX_RESPONSE_BYTES
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +99,8 @@ def _pinned_get(url: str, params: dict | None = None) -> dict | None:
     # resolve_safe_url validates SSRF policy and resolves hostname ONCE
     hostname, resolved_ip, port, scheme = resolve_safe_url(base_url)
 
-    timeout = urllib3.Timeout(connect=_TIMEOUT, read=_TIMEOUT)
+    timeout_secs = _request_timeout()
+    timeout = urllib3.Timeout(connect=timeout_secs, read=timeout_secs)
     headers = {"Host": hostname, "Accept": "application/json"}
 
     if scheme == "https":
@@ -132,6 +140,17 @@ def _pinned_get(url: str, params: dict | None = None) -> dict | None:
         return None
     if response.status < 200 or response.status >= 300:
         raise OSError(f"HTTP {response.status} from {url}")
+
+    # NOTE: urllib3 with preload_content=True (the default) has already read
+    # the full body into memory before we reach this check. This guard prevents
+    # *processing* oversized responses (JSON parse, DB write) but does NOT
+    # prevent the initial memory allocation. A full fix requires
+    # preload_content=False with manual streaming and a byte counter.
+    max_bytes = _max_response_bytes()
+    if len(response.data) > max_bytes:
+        raise OSError(
+            f"Response from {url} exceeded size limit ({len(response.data)} > {max_bytes} bytes)"
+        )
 
     try:
         return json.loads(response.data.decode("utf-8"))
@@ -182,13 +201,14 @@ def lookup_agent_from_peers(agent_id: str, db) -> Optional[object]:
     from api.models import PeerNode
 
     peers = db.query(PeerNode).all()
-    deadline = time.monotonic() + _PEER_LOOKUP_BUDGET
+    budget = _peer_lookup_budget()
+    deadline = time.monotonic() + budget
 
     for peer in peers:
         if time.monotonic() >= deadline:
             logger.warning(
                 "lookup_agent_from_peers: budget of %ds exhausted before checking all peers",
-                _PEER_LOOKUP_BUDGET,
+                budget,
             )
             break
         agent = _query_peer_for_agent(peer, agent_id, db)
@@ -283,6 +303,20 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
         )
         return None
 
+    # --- Agent-ID/cert binding check ---
+    # A malicious peer can return a response where data["agent_id"] differs
+    # from cert["agent_id"]. verify_certificate() only checks the signature
+    # and expiry — it does not validate this binding. Authorize.py's binding
+    # check would deny the authorization, but the mismatched record would
+    # still pollute the DB. Reject it here before writing anything.
+    if cert.get("agent_id") != agent_id:
+        logger.warning(
+            "Peer %s returned federated agent %s whose certificate is bound to "
+            "a different agent_id (%r) — not caching",
+            peer_node_url, agent_id, cert.get("agent_id"),
+        )
+        return None
+
     cert_json_str = json.dumps(cert, sort_keys=True)
     cert_hash = hashlib.sha256(cert_json_str.encode("utf-8")).hexdigest()
 
@@ -343,6 +377,17 @@ def _cache_federated_agent(data: dict, peer_node_url: str, db) -> Optional[objec
         db.add(agent)
         logger.info("Cached federated agent %s from %s", agent_id, peer_node_url)
     else:
+        # Never overwrite a locally registered agent with peer-supplied data.
+        # A rogue peer could supply data["agent_id"] matching a local agent's
+        # UUID and a valid cert for a different agent. The cert binding check
+        # in authorize.py would then block all authorizations for that agent —
+        # a targeted DoS with no privilege needed beyond being a registered peer.
+        if agent.source == "local":
+            logger.warning(
+                "Peer %s attempted to overwrite local agent %s with federated data — ignored",
+                peer_node_url, agent_id,
+            )
+            return agent
         if agent.cert_hash != cert_hash:
             agent.certificate = cert_json_str
             agent.cert_hash = cert_hash

@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from api.audit import audit
 from api.auth import get_current_org
+from api.config import settings
 from api.database import get_db
 from api.federation_client import discover_node, sync_merkle_root
 from api.models import PeerNode
@@ -46,7 +47,7 @@ router = APIRouter(prefix="/peers", tags=["Federation"])
 
 @router.get("/discover", response_model=PeerNodeDiscoverResponse)
 def discover_peer(
-    node_url: str = Query(..., description="Public URL of the peer node"),
+    node_url: str = Query(..., max_length=512, description="Public URL of the peer node"),
     org=Depends(get_current_org),
     _rl: None = Depends(peer_manage_limiter),
 ):
@@ -134,6 +135,20 @@ def add_peer(
             detail={
                 "error_code": "PEER_ALREADY_EXISTS",
                 "message": f"Peer {node_url} is already registered",
+                "timestamp": _ts(),
+            },
+        )
+
+    peer_count = db.query(PeerNode).count()
+    if peer_count >= settings.MAX_PEER_NODES:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": "PEER_LIMIT_EXCEEDED",
+                "message": (
+                    f"Maximum number of peer nodes ({settings.MAX_PEER_NODES}) reached. "
+                    "Remove an existing peer before adding a new one."
+                ),
                 "timestamp": _ts(),
             },
         )

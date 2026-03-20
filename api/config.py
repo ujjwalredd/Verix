@@ -89,6 +89,49 @@ class Settings(BaseSettings):
     # Empty string → audit events flow into the structured app log stream.
     AUDIT_LOG_FILE: str = ""
 
+    # ── Tunable TTLs and timeouts ──────────────────────────────────────────────
+    # Agent certificate validity period (days). 365 is common; 90 is stricter.
+    CERT_TTL_DAYS: int = 365
+
+    # CSAT (JWT authorization token) validity window. Short to limit exposure.
+    AUTH_TOKEN_TTL_MINUTES: int = 15
+
+    # Argon2id skip-cache TTL (seconds). Must be shorter than AUTH_TOKEN_TTL_MINUTES × 60.
+    API_KEY_CACHE_TTL_SECONDS: int = 60
+
+    # Maximum in-memory entries in the Argon2id skip-cache.
+    # Prevents unbounded growth under an attack sending unique API keys.
+    API_KEY_CACHE_MAX_SIZE: int = 10_000
+
+    # Federation response signature replay window (seconds).
+    FEDERATION_SIGNATURE_MAX_AGE_SECONDS: int = 300
+
+    # Per-peer HTTP request timeout for federation calls (seconds).
+    FEDERATION_REQUEST_TIMEOUT: int = 10
+
+    # Total wall-clock budget for a federated agent lookup across all peers (seconds).
+    FEDERATION_PEER_LOOKUP_BUDGET: int = 30
+
+    # Maximum response body size accepted from a peer node (bytes). Prevents
+    # memory exhaustion via a malicious peer returning a huge response.
+    FEDERATION_MAX_RESPONSE_BYTES: int = 1_048_576  # 1 MB
+
+    # Maximum number of policies per organization.
+    # evaluate_policies() queries all policies on every /authorize call; a very
+    # large policy set is a DoS vector.
+    MAX_POLICIES_PER_ORG: int = 100
+
+    # Maximum number of peer nodes registered globally.
+    # lookup_agent_from_peers() loads all peers on every unknown-agent /authorize
+    # call; an unbounded peer list is a memory and latency DoS vector.
+    MAX_PEER_NODES: int = 100
+
+    # Ledger entries that remain in outcome="pending" for longer than this many
+    # hours are marked "timed_out" by the background cleanup job. This prevents
+    # crashed clients from permanently consuming the policy rate-limit window.
+    # Set to 0 to disable the automatic timeout.
+    LEDGER_STALE_TIMEOUT_HOURS: int = 24
+
 
 settings = Settings()
 

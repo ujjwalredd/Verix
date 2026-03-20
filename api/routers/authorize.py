@@ -71,7 +71,7 @@ def _build_auth_token(
     """
     jti = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
-    exp = now + timedelta(minutes=15)
+    exp = now + timedelta(minutes=settings.AUTH_TOKEN_TTL_MINUTES)
 
     caps_hash = hashlib.sha256(
         json.dumps(sorted(capabilities), separators=(",", ":")).encode("utf-8")
@@ -112,6 +112,16 @@ def authorize_interaction(
     """
     # Per-org rate limit — prevents a leaked API key from flooding authorizations.
     authorize_org_limiter.by_org(org.id)
+
+    if body.initiating_agent_id == body.receiving_agent_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": "SELF_AUTHORIZATION",
+                "message": "An agent cannot authorize an interaction with itself",
+                "timestamp": _ts(),
+            },
+        )
 
     if not body.task_type or not body.task_type.strip():
         raise HTTPException(
@@ -305,7 +315,7 @@ def authorize_interaction(
         token=token,
         expires_at=exp,
         message=(
-            f"Interaction authorized. Token valid for 15 minutes. "
+            f"Interaction authorized. Token valid for {settings.AUTH_TOKEN_TTL_MINUTES} minutes. "
             f"Token ID (jti): {jti}{no_policy_warning}"
         ),
     )

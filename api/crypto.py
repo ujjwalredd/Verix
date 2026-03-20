@@ -106,8 +106,9 @@ def generate_certificate(
     Both signatures cover the same canonical payload. Both must verify.
     Returns the complete certificate dict with all signature fields populated.
     """
+    from api.config import settings
     now = datetime.now(timezone.utc)
-    expires = now + timedelta(days=365)
+    expires = now + timedelta(days=settings.CERT_TTL_DAYS)
 
     cert: Dict[str, Any] = {
         "cert_id": str(uuid.uuid4()),

@@ -40,7 +40,10 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-SIGNATURE_MAX_AGE_SECONDS = 300  # 5 minutes
+def _signature_max_age() -> int:
+    """Federation signature replay window in seconds. Read from config each call."""
+    from api.config import settings
+    return settings.FEDERATION_SIGNATURE_MAX_AGE_SECONDS
 
 
 # ---------------------------------------------------------------------------
@@ -148,9 +151,10 @@ def verify_peer_signature(
     except ValueError:
         return False, f"Invalid signed_at format: {signed_at!r}"
 
+    max_age = _signature_max_age()
     age = (datetime.now(timezone.utc) - ts).total_seconds()
-    if age > SIGNATURE_MAX_AGE_SECONDS:
-        return False, f"Response is too old ({int(age)}s > {SIGNATURE_MAX_AGE_SECONDS}s)"
+    if age > max_age:
+        return False, f"Response is too old ({int(age)}s > {max_age}s)"
     if age < -30:
         # Clock skew guard — reject responses from the future
         return False, "Response timestamp is in the future (clock skew?)"
@@ -180,6 +184,11 @@ def verify_peer_signature(
 # Node info builder (used by /.well-known/verix)
 # ---------------------------------------------------------------------------
 
+def _get_version() -> str:
+    from api.__version__ import __version__
+    return __version__
+
+
 def build_node_info(node_url: str, org_ids: list) -> Dict[str, Any]:
     """
     Build the signed node info document served at /.well-known/verix.
@@ -192,7 +201,7 @@ def build_node_info(node_url: str, org_ids: list) -> Dict[str, Any]:
         "node_public_key_ed25519": get_node_public_key_ed25519_b64(),
         "node_public_key_mldsa65": get_node_public_key_mldsa65_b64(),
         "orgs": org_ids,
-        "version": "1.0.0",
+        "version": _get_version(),
     }
     signed_at, signature = sign_payload(payload)
     return {**payload, "signed_at": signed_at, "signature": signature}

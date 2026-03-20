@@ -74,7 +74,7 @@ Existing solutions (OAuth 2.0, mTLS, API keys) were designed for human-facing AP
    Company X outbound policy: ✓ allowed
    Company Y inbound policy:  ✓ allowed  (fetched via federation if OrionBot is on a peer node)
 
-3. Verix issues a 15-minute Capability-Scoped Authorization Token (JWT)
+3. Verix issues a Capability-Scoped Authorization Token (JWT) — default 15 minutes (configurable via AUTH_TOKEN_TTL_MINUTES)
    Token binds: agent pair + task type + capabilities hash + expiry
 
 4. NexaBot opens a ledger entry using the token
@@ -106,7 +106,7 @@ docker compose -f docker-compose.dev.yml up
 
 Keys are auto-generated on first boot and persisted to a Docker volume. The API is available at `http://localhost:8000`.
 
-Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs)
+Interactive docs are **disabled by default** for security. Enable with `DOCS_ENABLED=true`: [http://localhost:8000/docs](http://localhost:8000/docs)
 
 ### Production (PostgreSQL + Redis)
 
@@ -202,11 +202,24 @@ Optional:
 | `REDIS_URL` | *(empty)* | Redis URL — enables distributed rate limiting |
 | `NODE_URL` | *(empty)* | Public URL of this node (required for federation) |
 | `LOG_FORMAT` | `json` | `json` (production) or `text` (dev) |
-| `METRICS_ENABLED` | `true` | Enable Prometheus `/metrics` endpoint |
+| `METRICS_ENABLED` | `false` | Enable Prometheus `/metrics` endpoint |
+| `DOCS_ENABLED` | `false` | Enable `/docs` and `/redoc` (disable in production) |
 | `OTEL_ENABLED` | `false` | Enable OpenTelemetry tracing |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(empty)* | OTLP/HTTP endpoint (e.g. Jaeger, Grafana Tempo) |
 | `AUDIT_LOG_FILE` | *(empty)* | Path for NDJSON audit log (SIEM-friendly) |
 | `AUTO_GENERATE_KEYS` | `false` | Auto-generate keys at startup (dev only) |
+| `CERT_TTL_DAYS` | `365` | Agent certificate lifetime in days |
+| `AUTH_TOKEN_TTL_MINUTES` | `15` | Authorization token (JWT) lifetime in minutes |
+| `API_KEY_CACHE_TTL_SECONDS` | `60` | Argon2id result cache TTL (skip re-hashing within window) |
+| `API_KEY_CACHE_MAX_SIZE` | `10000` | Maximum entries in the in-memory API key cache |
+| `MAX_POLICIES_PER_ORG` | `100` | Maximum trust policies per organization |
+| `MAX_PEER_NODES` | `100` | Maximum peer nodes registered globally |
+| `LEDGER_STALE_TIMEOUT_HOURS` | `24` | Hours before a stuck pending ledger entry is marked `timed_out` (0 = disabled) |
+| `FEDERATION_REQUEST_TIMEOUT` | `10` | Outbound federation HTTP request timeout (seconds) |
+| `FEDERATION_PEER_LOOKUP_BUDGET` | `30` | Total wall-clock budget for peer agent lookups (seconds) |
+| `FEDERATION_MAX_RESPONSE_BYTES` | `1048576` | Maximum federation response size (bytes) |
+| `FEDERATION_SIGNATURE_MAX_AGE_SECONDS` | `300` | Maximum age of a peer node signature (replay prevention) |
+| `TRUSTED_PROXY_IPS` | *(empty)* | Comma-separated IPs of trusted reverse proxies (X-Forwarded-For) |
 
 ---
 
@@ -256,7 +269,7 @@ Security-relevant events are written as append-only NDJSON to `AUDIT_LOG_FILE`:
  "org_id": "...", "initiating_agent_id": "...", "task_type": "data_query", "jti": "..."}
 ```
 
-Events: `agent_registered`, `agent_revoked`, `token_issued`, `ledger_entry_started`, `peer_added`, `policy_created`, `policy_deleted`, `chain_integrity_alert`, `cert_nearing_expiry`.
+Events: `org_created`, `api_key_created`, `api_key_revoked`, `agent_registered`, `agent_revoked`, `token_issued`, `ledger_entry_started`, `ledger_entry_completed`, `peer_added`, `peer_removed`, `peer_verified`, `policy_created`, `policy_deleted`, `chain_integrity_alert`, `cert_nearing_expiry`.
 
 ### OpenTelemetry tracing
 
@@ -269,6 +282,7 @@ Set `OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318` to 
 | Token cleanup | 5 minutes | Prune expired JTI replay-prevention rows |
 | Chain integrity | 10 minutes | Verify chain hashes for all org pairs; log CRITICAL on violation |
 | Cert expiry | 6 hours | Audit-log agent certificates expiring within 30 days |
+| Stale entry timeout | 1 hour | Mark pending ledger entries older than `LEDGER_STALE_TIMEOUT_HOURS` as `timed_out` |
 
 ---
 
@@ -367,6 +381,15 @@ curl -X POST http://localhost:8000/agents \
   -d '{"name": "ProcurementBot", "capabilities": ["purchase_order"], "trust_level": 3}'
 ```
 
+### Revoke an API key
+
+```bash
+# Revoke a specific key immediately — takes effect on the next request
+curl -X POST http://localhost:8000/organizations/{org_id}/api-keys/{key_id}/revoke \
+  -H "Authorization: Bearer vx_<your-key>"
+# → { "key_id": "...", "status": "revoked" }
+```
+
 ### Set trust policies
 
 ```bash
@@ -419,7 +442,8 @@ curl -X POST http://localhost:8000/ledger/complete \
 | GET | `/metrics` | None | Prometheus metrics |
 | GET | `/public-key` | None | Node's public keys for independent cert verification |
 | POST | `/organizations` | None | Register an organization |
-| POST | `/organizations/{id}/api-keys` | None / Bearer | Create API key |
+| POST | `/organizations/{id}/api-keys` | Bearer | Create API key |
+| POST | `/organizations/{id}/api-keys/{key_id}/revoke` | Bearer | Revoke an API key immediately |
 | POST | `/agents` | Bearer | Register an agent |
 | GET | `/agents` | Bearer | List your agents (paginated, filterable by status) |
 | GET | `/agents/{id}/verify` | None | Verify any agent's certificate (public) |
@@ -462,7 +486,111 @@ pytest tests/ -v
 Tests use an in-memory SQLite database and ephemeral key pairs — no `.env` required.
 
 ```
-89 passed in 6.8s
+92 passed in 7.4s
+```
+
+### End-to-End Test Output
+
+`tests/test_e2e.py` runs a full 18-step lifecycle against the live API stack — two real organizations, two agents, full authorize → ledger flow:
+
+```
+────────────────────────────────────────────────────────────
+  Step 1-4: Register Org A and Org B
+────────────────────────────────────────────────────────────
+  Org A → id=1f3a9c2e… key=vx_4b8d2f1a7e3c…
+  Org B → id=a7c2e84f… key=vx_9d3f1e6b2a0c…
+
+────────────────────────────────────────────────────────────
+  Step 5-6: Register Agent-A and Agent-B
+────────────────────────────────────────────────────────────
+  Agent-A → id=b3d1f2a4… org=1f3a9c2e…
+  Agent-B → id=e8c4a7b2… org=a7c2e84f…
+
+────────────────────────────────────────────────────────────
+  Step 7: Verify both agents via GET /agents/{id}/verify
+────────────────────────────────────────────────────────────
+  Agent-A verified: Certificate valid and active
+  Agent-B verified: Certificate valid and active
+
+────────────────────────────────────────────────────────────
+  Step 8: Authorize Agent-A → Agent-B (no policies)
+────────────────────────────────────────────────────────────
+  authorized=True
+  message=WARNING: No policies configured for one or both organizations...
+  token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…
+  ✓ No-policy warning emitted correctly
+
+────────────────────────────────────────────────────────────
+  Step 10: POST /ledger/start
+────────────────────────────────────────────────────────────
+  transaction_id=c2f4a8b1…
+  chain_hash=3a1d9f2e4b7c8e0a…
+  leaf_hash=7b2c5e1a9d4f3b8c…
+
+────────────────────────────────────────────────────────────
+  Step 10b: Token replay prevention
+────────────────────────────────────────────────────────────
+  ✓ Token replay correctly rejected: TOKEN_ALREADY_USED
+
+────────────────────────────────────────────────────────────
+  Step 11: POST /ledger/complete
+────────────────────────────────────────────────────────────
+  outcome=success
+  completed_at=2026-03-19T12:00:01Z
+
+────────────────────────────────────────────────────────────
+  Step 12: GET /ledger/merkle-root
+────────────────────────────────────────────────────────────
+  merkle_root=7b2c5e1a9d4f3b8c…  entry_count=1
+
+────────────────────────────────────────────────────────────
+  Step 13: GET /ledger/proof/{tx_id}
+────────────────────────────────────────────────────────────
+  leaf_hash=7b2c5e1a9d4f3b8c…
+  merkle_root=7b2c5e1a9d4f3b8c…
+  proof_steps=0
+
+────────────────────────────────────────────────────────────
+  Step 14: Org B creates inbound policy min_trust_level=2
+────────────────────────────────────────────────────────────
+  policy_id=f1a3c7d2…  min_trust_level=2  direction=inbound
+
+────────────────────────────────────────────────────────────
+  Step 15: Re-authorize (trust_level=3 >= min 2 → should pass)
+────────────────────────────────────────────────────────────
+  authorized=True  ✓ policy passed (trust 3 >= 2)
+
+────────────────────────────────────────────────────────────
+  Step 16: Org B creates blocking policy (blocked_org_ids=[Org A])
+────────────────────────────────────────────────────────────
+  block policy created for org_id=1f3a9c2e…
+
+────────────────────────────────────────────────────────────
+  Step 17: Authorization rejected by blocking policy
+────────────────────────────────────────────────────────────
+  authorized=False  error_code=POLICY_REJECTED
+  reason=Inbound policy rejected: initiating org is blocked
+
+────────────────────────────────────────────────────────────
+  Step 18: Revoke Org A's API key
+────────────────────────────────────────────────────────────
+  Created secondary key=vx_1c9a7f3b2e4d…  id=d4e2f8a1…
+  Revoked key d4e2f8a1… → status=revoked
+  ✓ Revoked key correctly rejected: HTTP 401
+  ✓ Original key still valid: HTTP 200
+
+────────────────────────────────────────────────────────────
+  ALL STEPS PASSED
+────────────────────────────────────────────────────────────
+
+  Org A:     1f3a9c2e-...
+  Org B:     a7c2e84f-...
+  Agent-A:   b3d1f2a4-...
+  Agent-B:   e8c4a7b2-...
+  Tx:        c2f4a8b1-...
+  Merkle:    7b2c5e1a9d4f3b8c...
+
+PASSED tests/test_e2e.py::TestEndToEnd::test_full_lifecycle
 ```
 
 ---
@@ -473,6 +601,7 @@ Tests use an in-memory SQLite database and ephemeral key pairs — no `.env` req
 agentscan/
 ├── api/
 │   ├── main.py              — FastAPI app, lifespan, middleware, system endpoints
+│   ├── __version__.py       — Single source of truth for the version string
 │   ├── config.py            — Settings (pydantic-settings, startup validation)
 │   ├── database.py          — SQLAlchemy engine + session factory (pool + pre-ping)
 │   ├── models.py            — ORM models: Organization, Agent, LedgerEntry,
@@ -532,7 +661,7 @@ agentscan/
 
 **Self-hostable, no mandatory SaaS.** Every company runs their own node. The cryptography enforces the guarantees — Verix itself does not need to be trusted.
 
-**Defense in depth.** Rate limiting at every write endpoint (per-org + per-IP). SSRF protection on all federation URLs. JTI replay prevention with TOCTOU-safe mutex. Argon2id + HMAC-SHA256 two-hash API key storage. Per-process key caching with `lru_cache`.
+**Defense in depth.** Rate limiting at every write endpoint (per-org + per-IP). SSRF protection on all federation URLs. JTI replay prevention with TOCTOU-safe mutex. Argon2id + HMAC-SHA256 two-hash API key storage with bounded in-memory cache. API key revocation with immediate cache invalidation. Per-process key caching with `lru_cache`. Thread-safe append-only audit log. Bounded policy lists, capabilities, and org ID arrays on all input schemas.
 
 ---
 

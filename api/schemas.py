@@ -70,6 +70,8 @@ class AgentCreate(BaseModel):
     @field_validator("capabilities")
     @classmethod
     def validate_capabilities(cls, v: List[str]) -> List[str]:
+        if len(v) > 50:
+            raise ValueError("Agent cannot have more than 50 capabilities")
         for cap in v:
             if "," in cap:
                 raise ValueError(
@@ -141,8 +143,8 @@ class AgentRevokeResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class AuthorizeRequest(BaseModel):
-    initiating_agent_id: str
-    receiving_agent_id: str
+    initiating_agent_id: str = Field(max_length=36)
+    receiving_agent_id: str = Field(max_length=36)
     task_type: str = Field(max_length=200)
 
 
@@ -161,8 +163,8 @@ class AuthorizeResponse(BaseModel):
 
 class LedgerStartRequest(BaseModel):
     token: str = Field(max_length=2048)
-    initiating_agent_id: str
-    receiving_agent_id: str
+    initiating_agent_id: str = Field(max_length=36)
+    receiving_agent_id: str = Field(max_length=36)
     task_type: str = Field(max_length=200)
     task_params_hash: Optional[str] = Field(default=None, max_length=256)
 
@@ -175,9 +177,9 @@ class LedgerStartResponse(BaseModel):
 
 
 class LedgerCompleteRequest(BaseModel):
-    transaction_id: str
+    transaction_id: str = Field(max_length=36)
     outcome: str = Field(pattern="^(success|failure)$")
-    artifacts_hash: Optional[str] = None
+    artifacts_hash: Optional[str] = Field(default=None, max_length=256)
 
 
 class LedgerCompleteResponse(BaseModel):
@@ -228,7 +230,19 @@ class PolicyCreate(BaseModel):
     min_trust_level: int = Field(ge=1, le=5)
     allowed_org_ids: Optional[List[str]] = None
     blocked_org_ids: Optional[List[str]] = None
-    rate_limit: int = Field(default=100, ge=1)
+    rate_limit: int = Field(default=100, ge=1, le=10_000)
+
+    @field_validator("allowed_org_ids", "blocked_org_ids")
+    @classmethod
+    def validate_org_id_list(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        if v is None:
+            return v
+        if len(v) > 500:
+            raise ValueError("Org ID list cannot exceed 500 entries")
+        for org_id in v:
+            if len(org_id) > 36:
+                raise ValueError(f"Org ID too long (max 36 chars): {org_id!r}")
+        return v
 
 
 class PolicyResponse(BaseModel):
@@ -331,11 +345,11 @@ class MerkleRootSignedResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class PeerNodeCreate(BaseModel):
-    node_url: str
+    node_url: str = Field(max_length=512)
     node_id: Optional[str] = None
     node_public_key_ed25519: Optional[str] = None   # if omitted, fetched via TOFU
     node_public_key_mldsa65: Optional[str] = None
-    label: Optional[str] = None
+    label: Optional[str] = Field(default=None, max_length=200)
     verified: bool = False
 
 

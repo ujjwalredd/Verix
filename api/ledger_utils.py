@@ -150,15 +150,15 @@ def get_prev_chain_hash(
     return last.chain_hash if last is not None else "GENESIS"
 
 
-def verify_chain_integrity(entries: list) -> bool:
+def verify_chain_integrity(entries) -> bool:
     """
-    Verify the sequential chain hash of an ordered list of LedgerEntry ORM
+    Verify the sequential chain hash of an ordered iterable of LedgerEntry ORM
     objects (oldest first, same org pair). Returns True only if every
     chain_hash matches the re-derived value.
-    """
-    if not entries:
-        return True
 
+    Accepts any iterable — including SQLAlchemy yield_per() queries — so
+    callers can stream large org pairs without materialising all rows at once.
+    """
     prev_hash = "GENESIS"
     for entry in entries:
         fields = _entry_fields_dict(entry)

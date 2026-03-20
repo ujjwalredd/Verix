@@ -28,11 +28,13 @@ Usage:
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
 _audit_logger = logging.getLogger("verix.audit")
 _audit_file = None  # set by configure_audit_log()
+_audit_lock = threading.Lock()  # serialises concurrent writes to _audit_file
 
 
 def configure_audit_log(file_path: str) -> None:
@@ -59,10 +61,11 @@ def configure_audit_log(file_path: str) -> None:
 
 def audit(event_type: str, **fields: Any) -> None:
     """
-    Emit a structured audit event.
+    Emit a structured audit event. Thread-safe.
 
-    Thread-safe for the common case (single write per call on CPython,
-    which holds the GIL across the write syscall for small payloads).
+    File writes are serialised with _audit_lock. Without the lock,
+    concurrent threads can interleave json.dumps + file.write calls,
+    producing malformed NDJSON lines that a SIEM cannot parse.
     """
     record: dict[str, Any] = {
         "event_type": event_type,
@@ -73,6 +76,7 @@ def audit(event_type: str, **fields: Any) -> None:
     line = json.dumps(record, default=str) + "\n"
 
     if _audit_file is not None:
-        _audit_file.write(line)
+        with _audit_lock:
+            _audit_file.write(line)
     else:
         _audit_logger.info(line.rstrip())

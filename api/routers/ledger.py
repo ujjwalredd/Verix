@@ -89,7 +89,7 @@ def _decode_token(token: str) -> dict:
             status_code=400,
             detail={
                 "error_code": "TOKEN_EXPIRED",
-                "message": "Authorization token has expired (15-minute window)",
+                "message": f"Authorization token has expired ({settings.AUTH_TOKEN_TTL_MINUTES}-minute window)",
                 "timestamp": _ts(),
             },
         )
@@ -140,6 +140,15 @@ def ledger_start(
             detail={
                 "error_code": "MISSING_JTI",
                 "message": "Authorization token is missing the jti claim",
+                "timestamp": _ts(),
+            },
+        )
+    if len(jti) > 36:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": "INVALID_TOKEN",
+                "message": "Invalid authorization token",
                 "timestamp": _ts(),
             },
         )
@@ -247,7 +256,7 @@ def ledger_start(
         token_expires_at = (
             datetime.fromtimestamp(token_exp, tz=timezone.utc)
             if token_exp
-            else now + timedelta(minutes=15)
+            else now + timedelta(minutes=settings.AUTH_TOKEN_TTL_MINUTES)
         )
 
         db.add(UsedToken(jti=jti, expires_at=token_expires_at))

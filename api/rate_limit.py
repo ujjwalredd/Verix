@@ -279,9 +279,36 @@ def _create_limiter(
         from api.config import settings
         if settings.REDIS_URL:
             return RedisRateLimiter(max_requests, window_seconds, prefix=prefix)
-    except Exception:
-        pass
+    except ImportError as exc:
+        # Only catch ImportError — a genuine settings failure (misconfiguration,
+        # missing env var) should not be silently swallowed here.
+        logger.warning(
+            "REDIS_URL is set but required package is unavailable: %s — "
+            "falling back to in-process rate limiting. Distributed rate "
+            "limiting is NOT active.",
+            exc,
+        )
     return SlidingWindowRateLimiter(max_requests, window_seconds)
+
+
+# ---------------------------------------------------------------------------
+# Rate limit parameters — named constants so operators can see and tune all
+# limits in one place without hunting through route handlers.
+# Format: (max_requests, window_seconds)
+# ---------------------------------------------------------------------------
+_RL_ORG_CREATE        = (10,  600)   # 10 org registrations / IP / 10 min
+_RL_API_KEY_CREATE    = (5,   60)    # 5 key creations / IP / min
+_RL_AGENT_VERIFY      = (60,  60)    # 60 agent verify lookups / IP / min
+_RL_FED_AGENT         = (120, 60)    # 120 federated agent fetches / IP / min
+_RL_FED_MERKLE        = (30,  60)    # 30 Merkle root fetches / IP / min
+_RL_AUTHORIZE_IP      = (100, 60)    # 100 authorize calls / IP / min
+_RL_AUTHORIZE_ORG     = (60,  60)    # 60 authorize calls / org / min
+_RL_LEDGER_START      = (120, 60)    # 120 ledger starts / org / min
+_RL_LEDGER_COMPLETE   = (120, 60)    # 120 ledger completes / org / min
+_RL_POLICY_CREATE     = (30,  60)    # 30 policy creates / org / min
+_RL_POLICY_READ       = (120, 60)    # 120 policy list/delete ops / org / min
+_RL_PEER_MANAGE       = (20,  60)    # 20 peer ops / IP / min
+_RL_WELL_KNOWN        = (60,  60)    # 60 discovery requests / IP / min
 
 
 # ---------------------------------------------------------------------------
@@ -289,36 +316,18 @@ def _create_limiter(
 # ---------------------------------------------------------------------------
 
 # Public IP-keyed limiters
-# POST /organizations — 10 registrations per IP per 10 minutes
-org_create_limiter = _create_limiter(max_requests=10, window_seconds=600, prefix="rl:verix:org_create")
-
-# GET /agents/{id}/verify — 60 lookups per IP per minute
-agent_verify_limiter = _create_limiter(max_requests=60, window_seconds=60, prefix="rl:verix:agent_verify")
-
-# GET /federation/agents/{id} — 120 per IP per minute
-federation_agent_limiter = _create_limiter(max_requests=120, window_seconds=60, prefix="rl:verix:fed_agent")
-
-# GET /federation/merkle-root — 30 per IP per minute
-federation_merkle_limiter = _create_limiter(max_requests=30, window_seconds=60, prefix="rl:verix:fed_merkle")
-
-# POST /authorize — IP-based limit prevents unauthenticated flooding.
-# 100 per IP per minute (authentication happens inside the handler).
-authorize_ip_limiter = _create_limiter(max_requests=100, window_seconds=60, prefix="rl:verix:authorize_ip")
+org_create_limiter = _create_limiter(*_RL_ORG_CREATE, prefix="rl:verix:org_create")
+api_key_create_limiter = _create_limiter(*_RL_API_KEY_CREATE, prefix="rl:verix:api_key_create")
+agent_verify_limiter = _create_limiter(*_RL_AGENT_VERIFY, prefix="rl:verix:agent_verify")
+federation_agent_limiter = _create_limiter(*_RL_FED_AGENT, prefix="rl:verix:fed_agent")
+federation_merkle_limiter = _create_limiter(*_RL_FED_MERKLE, prefix="rl:verix:fed_merkle")
+authorize_ip_limiter = _create_limiter(*_RL_AUTHORIZE_IP, prefix="rl:verix:authorize_ip")
+well_known_limiter = _create_limiter(*_RL_WELL_KNOWN, prefix="rl:verix:well_known")
+peer_manage_limiter = _create_limiter(*_RL_PEER_MANAGE, prefix="rl:verix:peer_manage")
 
 # Per-org authenticated write endpoint limiters (keyed by org ID via .by_org())
-# POST /authorize — 60 per org per minute
-authorize_org_limiter = _create_limiter(max_requests=60, window_seconds=60, prefix="rl:verix:authorize")
-
-# POST /ledger/start — 120 per org per minute
-ledger_start_org_limiter = _create_limiter(max_requests=120, window_seconds=60, prefix="rl:verix:ledger_start")
-
-# POST /ledger/complete — 120 per org per minute
-ledger_complete_org_limiter = _create_limiter(max_requests=120, window_seconds=60, prefix="rl:verix:ledger_complete")
-
-# Peer management — GET /peers/discover, POST /peers make outbound HTTP calls.
-# 20 per IP per minute prevents amplification via a compromised/leaked API key.
-peer_manage_limiter = _create_limiter(max_requests=20, window_seconds=60, prefix="rl:verix:peer_manage")
-
-# GET /.well-known/verix — public discovery endpoint, no auth.
-# 60 per IP per minute — enough for legitimate peer discovery.
-well_known_limiter = _create_limiter(max_requests=60, window_seconds=60, prefix="rl:verix:well_known")
+authorize_org_limiter = _create_limiter(*_RL_AUTHORIZE_ORG, prefix="rl:verix:authorize")
+ledger_start_org_limiter = _create_limiter(*_RL_LEDGER_START, prefix="rl:verix:ledger_start")
+ledger_complete_org_limiter = _create_limiter(*_RL_LEDGER_COMPLETE, prefix="rl:verix:ledger_complete")
+policy_create_limiter = _create_limiter(*_RL_POLICY_CREATE, prefix="rl:verix:policy_create")
+policy_read_limiter = _create_limiter(*_RL_POLICY_READ, prefix="rl:verix:policy_read")

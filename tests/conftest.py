@@ -91,11 +91,14 @@ from api.database import Base, get_db  # noqa: E402
 from api.main import app  # noqa: E402
 from api.rate_limit import (  # noqa: E402
     agent_verify_limiter,
+    api_key_create_limiter,
     authorize_ip_limiter,
     federation_agent_limiter,
     federation_merkle_limiter,
     org_create_limiter,
     peer_manage_limiter,
+    policy_create_limiter,
+    policy_read_limiter,
     well_known_limiter,
 )
 
@@ -124,11 +127,14 @@ def _no_rate_limit(request: Request) -> None:  # noqa: ARG001
     pass
 
 app.dependency_overrides[org_create_limiter] = _no_rate_limit
+app.dependency_overrides[api_key_create_limiter] = _no_rate_limit
 app.dependency_overrides[agent_verify_limiter] = _no_rate_limit
 app.dependency_overrides[authorize_ip_limiter] = _no_rate_limit
 app.dependency_overrides[federation_agent_limiter] = _no_rate_limit
 app.dependency_overrides[federation_merkle_limiter] = _no_rate_limit
 app.dependency_overrides[peer_manage_limiter] = _no_rate_limit
+app.dependency_overrides[policy_create_limiter] = _no_rate_limit
+app.dependency_overrides[policy_read_limiter] = _no_rate_limit
 app.dependency_overrides[well_known_limiter] = _no_rate_limit
 
 

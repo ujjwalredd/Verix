@@ -58,7 +58,15 @@ _ph = PasswordHasher(
 # ---------------------------------------------------------------------------
 # Short-lived Argon2id result cache
 # ---------------------------------------------------------------------------
-_CACHE_TTL: int = 60  # seconds
+# TTL and max size come from config so operators can tune them via env vars.
+# Functions (not module-level constants) so they always reflect the live
+# settings object; in practice settings are frozen at startup.
+def _cache_ttl() -> int:
+    return settings.API_KEY_CACHE_TTL_SECONDS
+
+def _cache_max_size() -> int:
+    return settings.API_KEY_CACHE_MAX_SIZE
+
 _auth_cache: dict = {}  # lookup_hash -> expiry_monotonic (float)
 _cache_lock = threading.Lock()
 
@@ -75,7 +83,18 @@ def _cache_hit(lookup_hash: str) -> bool:
 
 def _cache_set(lookup_hash: str) -> None:
     with _cache_lock:
-        _auth_cache[lookup_hash] = time.monotonic() + _CACHE_TTL
+        # Evict stale entries first; if still at cap, drop the oldest valid entry.
+        # This bounds memory to at most _cache_max_size() entries and prevents
+        # unbounded growth under an attack sending many unique API keys.
+        if len(_auth_cache) >= _cache_max_size():
+            now = time.monotonic()
+            stale = [k for k, v in _auth_cache.items() if v <= now]
+            for k in stale:
+                del _auth_cache[k]
+            if len(_auth_cache) >= _cache_max_size():
+                oldest = min(_auth_cache, key=_auth_cache.__getitem__)
+                del _auth_cache[oldest]
+        _auth_cache[lookup_hash] = time.monotonic() + _cache_ttl()
 
 
 def _cache_invalidate(lookup_hash: str) -> None:

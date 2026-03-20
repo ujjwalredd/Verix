@@ -32,6 +32,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from api.__version__ import __version__
 from api.config import settings
 from api.logging_setup import setup_logging
 
@@ -127,6 +128,20 @@ async def _check_chain_integrity() -> None:
                 .all()
             )
             for init_org, recv_org in pairs:
+                # Count separately — yield_per() returns a lazy iterable that
+                # cannot be measured with len() without consuming all rows.
+                entry_count = (
+                    db.query(LedgerEntry)
+                    .filter(
+                        LedgerEntry.initiating_org_id == init_org,
+                        LedgerEntry.receiving_org_id == recv_org,
+                    )
+                    .count()
+                )
+                # yield_per streams rows in batches of 1000 — avoids loading
+                # the entire history for a large org pair into memory at once.
+                # Do NOT wrap in list(): that would immediately materialise all
+                # rows, defeating the purpose entirely.
                 entries = (
                     db.query(LedgerEntry)
                     .filter(
@@ -134,7 +149,7 @@ async def _check_chain_integrity() -> None:
                         LedgerEntry.receiving_org_id == recv_org,
                     )
                     .order_by(LedgerEntry.created_at.asc(), LedgerEntry.id.asc())
-                    .all()
+                    .yield_per(1000)
                 )
                 if not verify_chain_integrity(entries):
                     chain_integrity_checks_total.labels(result="violation").inc()
@@ -148,16 +163,66 @@ async def _check_chain_integrity() -> None:
                         "chain_integrity_alert",
                         initiating_org_id=init_org,
                         receiving_org_id=recv_org,
-                        entry_count=len(entries),
+                        entry_count=entry_count,
                     )
                 else:
                     chain_integrity_checks_total.labels(result="ok").inc()
                     logger.debug(
                         "Chain integrity OK for org pair %s → %s (%d entries).",
-                        init_org, recv_org, len(entries),
+                        init_org, recv_org, entry_count,
                     )
         except Exception:
             logger.exception("Error during chain integrity check.")
+            db.rollback()
+        finally:
+            db.close()
+
+
+async def _timeout_stale_pending_entries() -> None:
+    """
+    Mark ledger entries that have been stuck in outcome='pending' for longer
+    than LEDGER_STALE_TIMEOUT_HOURS as 'timed_out'.
+
+    Without this, a client crash mid-interaction permanently consumes a slot
+    in the policy-engine rate-limit window (which counts pending entries).
+    Over time this silently blocks all new authorizations for an org pair.
+
+    Runs every hour. Disabled when LEDGER_STALE_TIMEOUT_HOURS=0.
+    """
+    from api.database import SessionLocal
+    from api.models import LedgerEntry
+
+    while True:
+        await asyncio.sleep(3600)   # check every hour
+        if settings.LEDGER_STALE_TIMEOUT_HOURS <= 0:
+            continue
+        db = SessionLocal()
+        try:
+            cutoff = datetime.now(timezone.utc) - timedelta(
+                hours=settings.LEDGER_STALE_TIMEOUT_HOURS
+            )
+            timed_out = (
+                db.query(LedgerEntry)
+                .filter(
+                    LedgerEntry.outcome == "pending",
+                    LedgerEntry.started_at < cutoff,
+                )
+                .all()
+            )
+            if timed_out:
+                for entry in timed_out:
+                    entry.outcome = "timed_out"
+                    entry.completed_at = datetime.now(timezone.utc)
+                db.commit()
+                logger.warning(
+                    "Marked %d stale pending ledger entr%s as timed_out "
+                    "(threshold: %dh).",
+                    len(timed_out),
+                    "y" if len(timed_out) == 1 else "ies",
+                    settings.LEDGER_STALE_TIMEOUT_HOURS,
+                )
+        except Exception:
+            logger.exception("Error during stale pending entry cleanup.")
             db.rollback()
         finally:
             db.close()
@@ -222,6 +287,13 @@ async def lifespan(application: FastAPI):
     from api.config import validate_settings
     validate_settings()
 
+    if not settings.NODE_URL:
+        logger.warning(
+            "NODE_URL is not configured. This node will advertise "
+            "'http://localhost:8000' to peers, which is unreachable externally. "
+            "Set NODE_URL to your node's public HTTPS URL before joining any peer network."
+        )
+
     # ── Audit log file ────────────────────────────────────────────────────────
     if settings.AUDIT_LOG_FILE:
         configure_audit_log(settings.AUDIT_LOG_FILE)
@@ -249,11 +321,12 @@ async def lifespan(application: FastAPI):
     cleanup_task = asyncio.create_task(_cleanup_expired_tokens())
     integrity_task = asyncio.create_task(_check_chain_integrity())
     expiry_task = asyncio.create_task(_warn_expiring_certs())
+    stale_task = asyncio.create_task(_timeout_stale_pending_entries())
 
     try:
         yield
     finally:
-        for task in (cleanup_task, integrity_task, expiry_task):
+        for task in (cleanup_task, integrity_task, expiry_task, stale_task):
             task.cancel()
             try:
                 await task
@@ -293,7 +366,7 @@ app = FastAPI(
         "and bilateral policy enforcement for cross-organizational AI agent "
         "communication."
     ),
-    version="1.0.0",
+    version=__version__,
     docs_url="/docs" if settings.DOCS_ENABLED else None,
     redoc_url="/redoc" if settings.DOCS_ENABLED else None,
 )
@@ -341,10 +414,13 @@ async def logging_and_metrics_middleware(request: Request, call_next):
 
     status = response.status_code
 
-    # Prometheus
+    # Prometheus — use the route template (e.g. /agents/{agent_id}/verify) rather
+    # than the raw path so UUIDs don't create unbounded label cardinality.
     if settings.METRICS_ENABLED and path not in ("/metrics", "/health"):
-        http_requests_total.labels(method=method, endpoint=path, status_code=str(status)).inc()
-        http_request_duration_seconds.labels(method=method, endpoint=path).observe(duration)
+        route = request.scope.get("route")
+        path_template = getattr(route, "path", path)
+        http_requests_total.labels(method=method, endpoint=path_template, status_code=str(status)).inc()
+        http_request_duration_seconds.labels(method=method, endpoint=path_template).observe(duration)
 
     # Structured access log (skip /health to avoid noise in k8s probes)
     if path != "/health":
@@ -451,7 +527,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 @app.get("/health", tags=["System"], summary="Liveness probe")
 def health():
     """Returns 200 when the process is running. Use /readiness for DB checks."""
-    return {"status": "ok", "service": "verix", "version": "1.0.0"}
+    return {"status": "ok", "service": "verix", "version": __version__}
 
 
 @app.get("/readiness", tags=["System"], summary="Readiness probe")
