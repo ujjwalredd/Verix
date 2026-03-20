@@ -99,7 +99,7 @@ Existing solutions (OAuth 2.0, mTLS, API keys) were designed for human-facing AP
 
 ```bash
 # Clone and start with SQLite + auto-generated keys
-git clone https://github.com/verix/verix
+git clone https://github.com/ujjwalredd/Verix
 cd verix
 docker compose -f docker-compose.dev.yml up
 ```
